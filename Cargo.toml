@@ -66,7 +66,7 @@ yazi-tty = { path = "vendor/yazi-tty" }
 
 [workspace]
 members = ["."]
-exclude = ["vendor/yazi-term", "vendor/yazi-tty", "vendor/grammers-session", "vendor/grammers-client", "vendor/grammers-mtsender", "vendor/libsql"]
+exclude = ["vendor/yazi-term", "vendor/yazi-tty", "vendor/libsql"]
 
 [patch.crates-io]
 libsql = { path = "vendor/libsql" }
