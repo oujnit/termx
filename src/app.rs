@@ -121,6 +121,8 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("translate", "翻译选中推文，或输入 :translate auto 切换全局自动翻译"),
     ("quoted", "在右侧分栏展开选中推文内部的被引用原帖"),
     ("video", "调用本机 IINA 播放器直接播放推文高清视频"),
+    ("link", "复制当前选中帖子的 https://x.com/... 链接"),
+    ("copy", "复制当前选中帖子的纯文本正文"),
     ("open", "在系统浏览器打开当前选中推文"),
     ("refresh", "刷新当前信息流或评论串"),
     ("status", "查看 Chrome 桥接、登录账号与终端图形协议状态"),
@@ -1772,6 +1774,22 @@ impl AppState {
         }
         if cmd == "video" || cmd == "play" {
             self.play_selected_video();
+            return Vec::new();
+        }
+        if cmd == "link" || cmd == "copy link" {
+            if let Some(tw) = self.selected_tweet() {
+                let url = tw.permalink();
+                copy_text_to_clipboard(&url);
+                self.set_status(format!("已复制帖子链接: {url}"));
+            }
+            return Vec::new();
+        }
+        if cmd == "copy" || cmd == "copy text" {
+            if let Some(tw) = self.selected_tweet() {
+                let text = tw.text.clone();
+                copy_text_to_clipboard(&text);
+                self.set_status("已复制推文正文到剪贴板");
+            }
             return Vec::new();
         }
         if cmd == "translate" {

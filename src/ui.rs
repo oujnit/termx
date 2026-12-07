@@ -941,7 +941,7 @@ fn render_compose_box(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 
     if app.compose_input.is_empty() && !focused {
         let hint = if app.compose_media.is_empty() {
-            "Enter 右侧展开评论 · l 点赞 · r 回复 · Ctrl-V 贴图 · b 书签 · c 发推 · ? 帮助"
+            "Enter 展开评论 · l 点赞 · r 回复 · Y 复制链接 · y 复制正文 · v 播视频 · b 书签 · ? 帮助"
         } else {
             "草稿含待发图片 · 按 i 进入编辑框并按 Enter 直接发出"
         };
