@@ -62,7 +62,13 @@ pub struct Tweet {
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub translation: Option<String>,
+    #[serde(default)]
+    pub translation_source: Option<String>,
     #[serde(default)]
     pub reply_count: u64,
     #[serde(default)]
@@ -124,6 +130,76 @@ impl Tweet {
         } else {
             parsed.format("%m/%d").to_string()
         }
+    }
+
+    #[must_use]
+    pub fn needs_chinese_translation(&self) -> bool {
+        if self
+            .translation
+            .as_ref()
+            .is_some_and(|t| !t.trim().is_empty())
+        {
+            return false;
+        }
+        let lang_lc = self.lang.to_ascii_lowercase();
+        if matches!(
+            lang_lc.as_str(),
+            "zh" | "zh-cn" | "zh-tw" | "zh-hans" | "zh-hant" | "zxx" | "qme" | "qam" | "qct" | "qht" | "qst"
+        ) {
+            return false;
+        }
+        is_foreign_text(&self.text)
+    }
+}
+
+fn is_cjk_han(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2A6DF | 0xF900..=0xFAFF
+    )
+}
+
+#[must_use]
+pub fn is_foreign_text(raw: &str) -> bool {
+    let mut alpha_total = 0_usize;
+    let mut han_count = 0_usize;
+    for token in raw.split_whitespace() {
+        if token.starts_with("http://")
+            || token.starts_with("https://")
+            || token.starts_with('@')
+        {
+            continue;
+        }
+        let clean = token.trim_start_matches('#');
+        for ch in clean.chars() {
+            if is_cjk_han(ch) {
+                han_count += 1;
+                alpha_total += 1;
+            } else if ch.is_alphabetic() {
+                alpha_total += 1;
+            }
+        }
+    }
+    if alpha_total < 2 {
+        return false;
+    }
+    // Skip posts that are already predominantly Chinese (including mixed CN + EN tech terms)
+    han_count * 100 < alpha_total * 45
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_foreign_posts_while_skipping_chinese_and_mixed_posts() {
+        assert!(is_foreign_text(
+            "Nice effort! But it all comes back to business: he wants to sell his shoes."
+        ));
+        assert!(is_foreign_text("今日もいい天気ですね"));
+        assert!(!is_foreign_text("在dy刷到一只啥猫"));
+        assert!(!is_foreign_text("用 Rust 写 TUI 真的非常丝滑"));
+        assert!(!is_foreign_text("https://x.com/someone/status/12345 @alice"));
     }
 }
 
@@ -237,6 +313,10 @@ pub enum BridgeCommand {
     FetchMedia {
         url: String,
     },
+    TranslateTweet {
+        tweet_id: String,
+        text: String,
+    },
     SearchLocal {
         query: String,
         request_id: u64,
@@ -315,6 +395,11 @@ pub enum WorkerEvent {
     MediaFailed {
         url: String,
         error: String,
+    },
+    TweetTranslated {
+        tweet_id: String,
+        translation: String,
+        source: String,
     },
     LocalSearchResults {
         query: String,

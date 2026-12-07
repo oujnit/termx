@@ -170,6 +170,9 @@ async fn run_tui() -> Result<()> {
         for media_cmd in app.request_visible_media() {
             let _ = commands.try_send(media_cmd);
         }
+        for tr_cmd in app.request_visible_translations() {
+            let _ = commands.try_send(tr_cmd);
+        }
 
         tokio::select! {
             term_ev = terminal.next_event() => {

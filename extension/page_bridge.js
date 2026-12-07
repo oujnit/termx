@@ -153,7 +153,9 @@
     const switches = collectFeatureSwitches();
     const features = {};
     for (const name of op.featureNames || []) {
-      if (Object.prototype.hasOwnProperty.call(switches, name)) {
+      if (name === "responsive_web_grok_show_grok_translated_post") {
+        features[name] = true;
+      } else if (Object.prototype.hasOwnProperty.call(switches, name)) {
         features[name] = Boolean(switches[name]?.value);
       } else {
         features[name] = false;
@@ -202,7 +204,7 @@
       "x-csrf-token": ct0,
       "x-twitter-active-user": "yes",
       "x-twitter-auth-type": "OAuth2Session",
-      "x-twitter-client-language": navigator.language || "en",
+      "x-twitter-client-language": payload.clientLanguage || "zh-cn",
     };
 
     if (nativeGenTxId) {
@@ -241,6 +243,53 @@
     };
   }
 
+  async function executeNativeTranslate(payload) {
+    scanWebpackModules();
+    const tweetId = String(payload.tweetId || "");
+    const targetLang = String(payload.targetLang || "zh-cn");
+    if (!tweetId) {
+      throw new Error("Missing tweetId for native translation");
+    }
+    const ct0 = readCookie("ct0");
+    if (!ct0) {
+      throw new Error("Missing ct0 cookie");
+    }
+
+    for (const src of ["X", "Google"]) {
+      const pathname = `/i/api/1.1/strato/column/None/tweetId=${tweetId},destinationLanguage=None,translationSource=Some(${src}),feature=None,timeout=None,onlyCached=None/translation/service/translateTweet`;
+      const headers = {
+        authorization: X_WEB_BEARER,
+        "x-csrf-token": ct0,
+        "x-twitter-active-user": "yes",
+        "x-twitter-auth-type": "OAuth2Session",
+        "x-twitter-client-language": targetLang,
+      };
+      if (nativeGenTxId) {
+        try {
+          const txId = await nativeGenTxId("https://x.com", pathname, "GET");
+          if (txId && typeof txId === "string") {
+            headers["x-client-transaction-id"] = txId;
+          }
+        } catch (_) {}
+      }
+      const resp = await originalFetch(`https://x.com${pathname}`, {
+        method: "GET",
+        credentials: "include",
+        headers,
+      });
+      if (resp.ok) {
+        const json = await resp.json().catch(() => null);
+        if (json && typeof json.translation === "string" && json.translation.trim()) {
+          return {
+            translation: json.translation.trim(),
+            source: src === "X" ? "Grok" : json.translationSource || "X",
+          };
+        }
+      }
+    }
+    throw new Error("X native translateTweet returned empty translation");
+  }
+
   window.addEventListener("message", async (event) => {
     if (event.source !== window || !event.data || event.data.channel !== CHANNEL_REQ) {
       return;
@@ -259,6 +308,8 @@
         };
       } else if (action === "graphql") {
         data = await executeGraphql(payload || {});
+      } else if (action === "translate_tweet") {
+        data = await executeNativeTranslate(payload || {});
       } else {
         throw new Error(`Unknown page bridge action: ${action}`);
       }

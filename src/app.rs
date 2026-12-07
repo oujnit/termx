@@ -1,6 +1,6 @@
 //! Single-owner TUI application state machine and action reducer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -114,6 +114,7 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("like", "点赞或取消点赞选中推文"),
     ("bookmark", "收藏或取消收藏选中推文"),
     ("retweet", "转推或取消转推选中推文"),
+    ("translate", "翻译选中推文，或输入 :translate auto 切换全局自动翻译"),
     ("open", "在系统浏览器打开当前选中推文"),
     ("refresh", "刷新当前信息流或评论串"),
     ("status", "查看 Chrome 桥接、登录账号与终端图形协议状态"),
@@ -154,6 +155,11 @@ pub struct AppState {
     pub media_slots: Vec<MediaSlot>,
     pub media_paths: BTreeMap<String, PathBuf>,
     pub media_failures: BTreeMap<String, String>,
+
+    pub auto_translate: bool,
+    pub visible_untranslated: Vec<(String, String)>,
+    pub requested_translations: HashSet<String>,
+    pub hidden_translations: HashSet<String>,
 
     pub sidebar_rect: Rect,
     pub timeline_rect: Rect,
@@ -201,6 +207,7 @@ impl AppState {
             feed_views.insert(f.clone(), view);
         }
 
+        let auto_translate = config.auto_translate;
         Self {
             should_quit: false,
             focus: Focus::Timeline,
@@ -229,6 +236,10 @@ impl AppState {
             media_slots: Vec::new(),
             media_paths: BTreeMap::new(),
             media_failures: BTreeMap::new(),
+            auto_translate,
+            visible_untranslated: Vec::new(),
+            requested_translations: HashSet::new(),
+            hidden_translations: HashSet::new(),
             sidebar_rect: Rect::default(),
             timeline_rect: Rect::default(),
             thread_rect: Rect::default(),
@@ -361,6 +372,7 @@ impl AppState {
                         self.feed_views.entry(kind).or_default();
                     }
                 }
+                self.auto_translate = cfg.auto_translate;
                 self.config = cfg;
                 self.config_error = None;
                 self.set_status("已重新加载 config.lua");
@@ -382,6 +394,25 @@ impl AppState {
                 && !self.media_failures.contains_key(url)
             {
                 cmds.push(BridgeCommand::FetchMedia { url: url.clone() });
+            }
+        }
+        cmds
+    }
+
+    pub fn request_visible_translations(&mut self) -> Vec<BridgeCommand> {
+        if !self.auto_translate || !self.bridge_connected {
+            return Vec::new();
+        }
+        let mut cmds = Vec::new();
+        for (id, text) in &self.visible_untranslated {
+            if self.requested_translations.insert(id.clone()) {
+                cmds.push(BridgeCommand::TranslateTweet {
+                    tweet_id: id.clone(),
+                    text: text.clone(),
+                });
+                if cmds.len() >= 6 {
+                    break;
+                }
             }
         }
         cmds
@@ -435,6 +466,7 @@ impl AppState {
                     self.set_status(msg);
                 }
                 if newly_ready {
+                    self.requested_translations.clear();
                     let cur_feed = self.current_feed_kind().clone();
                     if let Some(v) = self.feed_views.get_mut(&cur_feed) {
                         v.loading = true;
@@ -639,6 +671,13 @@ impl AppState {
             WorkerEvent::MediaFailed { url, error } => {
                 self.media_failures.insert(url, error);
             }
+            WorkerEvent::TweetTranslated {
+                tweet_id,
+                translation,
+                source,
+            } => {
+                self.apply_translation_everywhere(&tweet_id, &translation, &source);
+            }
             WorkerEvent::LocalSearchResults {
                 query: _,
                 request_id,
@@ -698,6 +737,89 @@ impl AppState {
                 }
             }
         }
+    }
+
+    fn apply_translation_everywhere(&mut self, tweet_id: &str, translation: &str, source: &str) {
+        let assign = |tw: &mut Tweet| {
+            if tw.id == tweet_id {
+                tw.translation = Some(translation.to_owned());
+                tw.translation_source = Some(source.to_owned());
+            }
+            if let Some(q) = tw.quoted.as_mut()
+                && q.id == tweet_id
+            {
+                q.translation = Some(translation.to_owned());
+                q.translation_source = Some(source.to_owned());
+            }
+        };
+        for view in self.feed_views.values_mut() {
+            for tw in &mut view.tweets {
+                assign(tw);
+            }
+        }
+        for thread in &mut self.thread_stack {
+            for tw in &mut thread.tweets {
+                assign(tw);
+            }
+        }
+        if let Overlay::LocalSearch { results, .. } = &mut self.overlay {
+            for tw in results {
+                assign(tw);
+            }
+        }
+    }
+
+    fn toggle_or_trigger_selected_translation(&mut self) -> Vec<BridgeCommand> {
+        let Some(tw) = self.selected_tweet().cloned() else {
+            return Vec::new();
+        };
+        let has_main_tr = tw.translation.as_ref().is_some_and(|t| !t.is_empty());
+        let has_quote_tr = tw
+            .quoted
+            .as_ref()
+            .and_then(|q| q.translation.as_ref())
+            .is_some_and(|t| !t.is_empty());
+
+        if has_main_tr || has_quote_tr {
+            if self.hidden_translations.contains(&tw.id) {
+                self.hidden_translations.remove(&tw.id);
+                if let Some(q) = &tw.quoted {
+                    self.hidden_translations.remove(&q.id);
+                }
+                self.set_status("已展开译文");
+            } else {
+                self.hidden_translations.insert(tw.id);
+                if let Some(q) = &tw.quoted {
+                    self.hidden_translations.insert(q.id.clone());
+                }
+                self.set_status("已收起该条译文 · 再按 x 展开");
+            }
+            return Vec::new();
+        }
+
+        let mut cmds = Vec::new();
+        if !tw.text.trim().is_empty() {
+            self.hidden_translations.remove(&tw.id);
+            self.requested_translations.insert(tw.id.clone());
+            cmds.push(BridgeCommand::TranslateTweet {
+                tweet_id: tw.id,
+                text: tw.text,
+            });
+        }
+        if let Some(q) = tw.quoted
+            && !q.text.trim().is_empty()
+        {
+            self.hidden_translations.remove(&q.id);
+            self.requested_translations.insert(q.id.clone());
+            cmds.push(BridgeCommand::TranslateTweet {
+                tweet_id: q.id,
+                text: q.text,
+            });
+        }
+        if !cmds.is_empty() {
+            self.set_status("正在请求翻译…");
+        }
+        cmds
     }
 
     pub fn handle_paste(&mut self, text: &str) -> Vec<BridgeCommand> {
@@ -1139,6 +1261,16 @@ impl AppState {
             }
             // Lowercase `l`, uppercase `L`, or `Space` all toggle Like!
             (_, Some('l' | 'L' | ' ')) => self.toggle_selected_like(),
+            (_, Some('x')) => self.toggle_or_trigger_selected_translation(),
+            (_, Some('X')) => {
+                self.auto_translate = !self.auto_translate;
+                self.set_status(if self.auto_translate {
+                    "已开启外语推文自动双语翻译"
+                } else {
+                    "已关闭自动翻译 · 仍可按 x 单条翻译"
+                });
+                Vec::new()
+            }
             (_, Some('b')) => self.toggle_selected_bookmark(),
             (_, Some('t')) => self.toggle_selected_retweet(),
             (_, Some('r' | 'i')) => {
@@ -1471,6 +1603,18 @@ impl AppState {
         }
         if cmd == "open" {
             self.open_selected_in_browser();
+            return Vec::new();
+        }
+        if cmd == "translate" {
+            return self.toggle_or_trigger_selected_translation();
+        }
+        if cmd == "translate auto" {
+            self.auto_translate = !self.auto_translate;
+            self.set_status(if self.auto_translate {
+                "已开启外语推文自动双语翻译"
+            } else {
+                "已关闭自动翻译 · 仍可按 x 单条翻译"
+            });
             return Vec::new();
         }
         if let Some(rest) = cmd.strip_prefix("search ") {

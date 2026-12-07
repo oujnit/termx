@@ -517,6 +517,11 @@ async fn worker_loop(
     let mut in_flight_media: HashSet<String> = HashSet::new();
     let (media_done_tx, mut media_done_rx) = mpsc::channel::<String>(64);
 
+    let translate_sem = Arc::new(tokio::sync::Semaphore::new(2));
+    let mut in_flight_tr: HashSet<String> = HashSet::new();
+    let mut failed_tr: HashSet<String> = HashSet::new();
+    let (tr_done_tx, mut tr_done_rx) = mpsc::channel::<(String, bool)>(64);
+
     // Attempt immediate initial connect
     if let Ok(mut c) = RpcConnection::connect(port, disc_tx.clone()).await {
         probe_and_report(&mut c, &events).await;
@@ -557,6 +562,12 @@ async fn worker_loop(
         tokio::select! {
             Some(done_url) = media_done_rx.recv() => {
                 in_flight_media.remove(&done_url);
+            }
+            Some((done_tid, ok)) = tr_done_rx.recv() => {
+                in_flight_tr.remove(&done_tid);
+                if !ok {
+                    failed_tr.insert(done_tid);
+                }
             }
             Some(()) = disc_rx.recv() => {
                 conn = None;
@@ -660,6 +671,45 @@ async fn worker_loop(
                             });
                         }
                     }
+                    BridgeCommand::TranslateTweet { tweet_id, text } => {
+                        if in_flight_tr.contains(&tweet_id) || failed_tr.contains(&tweet_id) {
+                            continue;
+                        }
+                        let Some(c) = conn.as_mut() else { continue; };
+                        if let Ok(rx) = c.call(json!({
+                            "op": "translate",
+                            "tweet_id": tweet_id,
+                            "text": text,
+                            "target_lang": "zh-cn",
+                        })).await {
+                            in_flight_tr.insert(tweet_id.clone());
+                            let sem = Arc::clone(&translate_sem);
+                            let ev = events.clone();
+                            let st = store.clone();
+                            let done_tx = tr_done_tx.clone();
+                            tokio::spawn(async move {
+                                let _permit = sem.acquire_owned().await;
+                                let mut succeeded = false;
+                                if let Ok(Ok(Ok(val))) = tokio::time::timeout(Duration::from_secs(15), rx).await
+                                    && let Some(tr) = val.get("translation").and_then(Value::as_str)
+                                    && !tr.trim().is_empty()
+                                {
+                                    let clean_tr = tr.trim().to_owned();
+                                    let source = val.get("source").and_then(Value::as_str).unwrap_or("Grok").to_owned();
+                                    if let Some(s) = st {
+                                        let _ = s.save_translation(&tweet_id, &clean_tr, &source).await;
+                                    }
+                                    let _ = ev.send(WorkerEvent::TweetTranslated {
+                                        tweet_id: tweet_id.clone(),
+                                        translation: clean_tr,
+                                        source,
+                                    }).await;
+                                    succeeded = true;
+                                }
+                                let _ = done_tx.send((tweet_id, succeeded)).await;
+                            });
+                        }
+                    }
                     BridgeCommand::Ping => {
                         if conn.is_none()
                             && let Ok(c) = RpcConnection::connect(port, disc_tx.clone()).await
@@ -716,12 +766,13 @@ async fn worker_loop(
                             tokio::spawn(async move {
                                 match tokio::time::timeout(RPC_TIMEOUT, rx).await {
                                     Ok(Ok(Ok(val))) => {
-                                        let tweets: Vec<Tweet> = val.get("tweets")
+                                        let mut tweets: Vec<Tweet> = val.get("tweets")
                                             .and_then(|v| serde_json::from_value(v.clone()).ok())
                                             .unwrap_or_default();
                                         let bottom_cursor = val.get("bottom_cursor").and_then(Value::as_str).map(str::to_owned);
                                         if let Some(s) = st {
                                             let _ = s.upsert_tweets(&tweets).await;
+                                            s.hydrate_translations(&mut tweets).await;
                                         }
                                         let mut seen = HashSet::new();
                                         let mut ready = Vec::new();
@@ -942,7 +993,7 @@ async fn spawn_feed_rpc(
     tokio::spawn(async move {
         match tokio::time::timeout(RPC_TIMEOUT, rx).await {
             Ok(Ok(Ok(val))) => {
-                let tweets: Vec<Tweet> = val
+                let mut tweets: Vec<Tweet> = val
                     .get("tweets")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
@@ -972,6 +1023,7 @@ async fn spawn_feed_rpc(
 
                 if let Some(s) = &store {
                     let _ = s.save_feed(&feed.storage_key(), &tweets, append).await;
+                    s.hydrate_translations(&mut tweets).await;
                 }
 
                 let mut seen = HashSet::new();

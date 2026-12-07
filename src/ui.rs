@@ -22,11 +22,13 @@ const WARNING: Color = Color::Yellow;
 const LIKE_COLOR: Color = Color::LightRed;
 const RETWEET_COLOR: Color = Color::LightGreen;
 const BOOKMARK_COLOR: Color = Color::Yellow;
+const TRANSLATION_COLOR: Color = Color::LightCyan;
 const INLINE_IMG_HEIGHT: u16 = 10;
 const MIN_THREAD_SPLIT_WIDTH: u16 = 86;
 
 pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     app.media_slots.clear();
+    app.visible_untranslated.clear();
     app.timeline_hitboxes.clear();
     app.thread_hitboxes.clear();
     app.sidebar_rect = Rect::default();
@@ -263,6 +265,7 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
 
     let mut hitboxes = Vec::new();
     let mut slots = Vec::new();
+    let mut untranslated = Vec::new();
     render_tweet_list(
         frame,
         inner,
@@ -273,6 +276,7 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
         app,
         &mut hitboxes,
         &mut slots,
+        &mut untranslated,
     );
     if let Some(view) = app.feed_views.get_mut(&kind) {
         view.scroll_top = scroll_top;
@@ -280,6 +284,7 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
     app.timeline_hitboxes = hitboxes;
     if emit_media {
         app.media_slots.extend(slots);
+        app.visible_untranslated.extend(untranslated);
     }
 }
 
@@ -339,6 +344,7 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
 
     let mut hitboxes = Vec::new();
     let mut slots = Vec::new();
+    let mut untranslated = Vec::new();
     render_tweet_list(
         frame,
         inner,
@@ -349,6 +355,7 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
         app,
         &mut hitboxes,
         &mut slots,
+        &mut untranslated,
     );
     if let Some(thread) = app.thread_stack.last_mut() {
         thread.scroll_top = scroll_top;
@@ -356,6 +363,7 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
     app.thread_hitboxes = hitboxes;
     if emit_media {
         app.media_slots.extend(slots);
+        app.visible_untranslated.extend(untranslated);
     }
 }
 
@@ -370,6 +378,7 @@ fn render_tweet_list(
     app: &AppState,
     hitboxes: &mut Vec<(Rect, usize)>,
     media_slots: &mut Vec<MediaSlot>,
+    untranslated: &mut Vec<(String, String)>,
 ) {
     let inline_images = app.config.messages.images.inline();
     let spacing = app.config.messages.spacing;
@@ -377,7 +386,16 @@ fn render_tweet_list(
     let card_layouts: Vec<PreparedCard> = tweets
         .iter()
         .enumerate()
-        .map(|(idx, tw)| prepare_card(tw, idx == selected, pane_focused, inner.width, inline_images))
+        .map(|(idx, tw)| {
+            prepare_card(
+                tw,
+                idx == selected,
+                pane_focused,
+                inner.width,
+                inline_images,
+                &app.hidden_translations,
+            )
+        })
         .collect();
 
     if selected < *scroll_top {
@@ -406,6 +424,17 @@ fn render_tweet_list(
         let draw_h = card.total_height.min(avail_h);
         let card_rect = Rect::new(inner.x, cursor_y, inner.width, draw_h);
         hitboxes.push((card_rect, idx));
+
+        let tw_ref = &tweets[idx];
+        if !app.hidden_translations.contains(&tw_ref.id) && tw_ref.needs_chinese_translation() {
+            untranslated.push((tw_ref.id.clone(), tw_ref.text.clone()));
+        }
+        if let Some(q) = &tw_ref.quoted
+            && !app.hidden_translations.contains(&q.id)
+            && q.needs_chinese_translation()
+        {
+            untranslated.push((q.id.clone(), q.text.clone()));
+        }
 
         let bg = app
             .config
@@ -536,6 +565,7 @@ fn prepare_card(
     pane_focused: bool,
     width: u16,
     inline_images: bool,
+    hidden_translations: &std::collections::HashSet<String>,
 ) -> PreparedCard {
     let marker = if selected { "▌ " } else { "  " };
     let marker_style = if selected && pane_focused {
@@ -603,6 +633,31 @@ fn prepare_card(
         }
     }
 
+    if !hidden_translations.contains(&tw.id)
+        && let Some(tr) = &tw.translation
+    {
+        let clean_tr = crate::model::sanitize_terminal_text(tr);
+        if !clean_tr.trim().is_empty() {
+            let tag = match tw.translation_source.as_deref() {
+                Some("Grok") => "Grok译",
+                _ => "译",
+            };
+            let tr_rows = wrap_cells(&clean_tr, text_width.saturating_sub(8).max(12));
+            for (i, row) in tr_rows.into_iter().enumerate() {
+                let prefix = if i == 0 {
+                    format!("┊ {tag}: ")
+                } else {
+                    "┊     ".to_owned()
+                };
+                top_lines.push(Line::from(vec![
+                    Span::styled(marker.to_owned(), marker_style),
+                    Span::styled(prefix, Style::default().fg(MUTED)),
+                    Span::styled(row, Style::default().fg(TRANSLATION_COLOR)),
+                ]));
+            }
+        }
+    }
+
     if let Some(q) = &tw.quoted {
         let q_header = format!(
             "┌ {} @{}",
@@ -623,6 +678,25 @@ fn prepare_card(
                 Span::styled("│ ", Style::default().fg(MUTED)),
                 Span::styled(q_row, Style::default().fg(Color::Gray)),
             ]));
+        }
+        if !hidden_translations.contains(&q.id)
+            && let Some(q_tr) = &q.translation
+        {
+            let clean_qtr = crate::model::sanitize_terminal_text(q_tr);
+            if !clean_qtr.trim().is_empty() {
+                for (i, q_row) in wrap_cells(&clean_qtr, text_width.saturating_sub(8).max(12))
+                    .into_iter()
+                    .take(4)
+                    .enumerate()
+                {
+                    let prefix = if i == 0 { "│ 译: " } else { "│     " };
+                    top_lines.push(Line::from(vec![
+                        Span::styled(marker.to_owned(), marker_style),
+                        Span::styled(prefix, Style::default().fg(MUTED)),
+                        Span::styled(q_row, Style::default().fg(TRANSLATION_COLOR)),
+                    ]));
+                }
+            }
         }
     }
 
@@ -774,7 +848,7 @@ fn render_compose_box(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 
     if app.compose_input.is_empty() && !focused {
         frame.render_widget(
-            Paragraph::new("Enter 右侧展开评论 · l 点赞 · b 书签 · r 回复 · c 发推 · w 浏览器打开 · ? 帮助")
+            Paragraph::new("Enter 右侧展开评论 · l 点赞 · x 译文开关 · b 书签 · r 回复 · c 发推 · ? 帮助")
                 .style(Style::default().fg(MUTED)),
             text_area,
         );
@@ -850,6 +924,11 @@ fn render_statusline(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
         WARNING
     };
 
+    let tr_text = if app.auto_translate {
+        "译:自动 "
+    } else {
+        "译:手动 "
+    };
     let total = app.active_tweets().len();
     let pos_text = if total > 0 {
         format!("{}/{} ", app.selected_index() + 1, total)
@@ -857,7 +936,8 @@ fn render_statusline(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
         String::new()
     };
 
-    let right_width = u16::try_from(conn_text.width() + pos_text.width()).unwrap_or(20);
+    let right_width =
+        u16::try_from(tr_text.width() + conn_text.width() + pos_text.width()).unwrap_or(24);
     let cols =
         Layout::horizontal([Constraint::Min(10), Constraint::Length(right_width)]).split(area);
 
@@ -879,6 +959,10 @@ fn render_statusline(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     frame.render_widget(Paragraph::new(left_line), cols[0]);
 
     let right_line = Line::from(vec![
+        Span::styled(
+            tr_text,
+            Style::default().fg(if app.auto_translate { ACCENT } else { MUTED }),
+        ),
         Span::styled(conn_text, Style::default().fg(conn_color)),
         Span::styled(pos_text, Style::default().fg(MUTED)),
     ]);

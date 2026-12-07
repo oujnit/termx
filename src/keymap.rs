@@ -15,6 +15,7 @@ pub const DEFAULT_CONFIG_LUA: &str = r#"-- TermX declarative configuration. Relo
 return {
   ghost_text = "Enter 发送 · Ctrl-J 换行 · Esc 保存草稿返回",
   nerd_font = false,
+  auto_translate = true,
   sidebar = { width = 24, time_color = "cyan", unread_color = "yellow" },
   messages = { spacing = 0, alternating = true, images = "inline" },
   -- Pin extra feeds in the left sidebar ("@handle" for users, or any search query):
@@ -35,6 +36,7 @@ pub struct UserConfig {
     pub statusline: crate::statusline::Configuration,
     pub feeds: Vec<String>,
     pub enter_sends: bool,
+    pub auto_translate: bool,
 }
 
 impl Default for UserConfig {
@@ -50,6 +52,7 @@ impl Default for UserConfig {
             statusline: crate::statusline::Configuration::default(),
             feeds: Vec::new(),
             enter_sends: true,
+            auto_translate: true,
         }
     }
 }
@@ -122,6 +125,7 @@ pub const HELP_ENTRIES: &[BindingHelp] = &[
     BindingHelp { context: "评论分栏", keys: "Left 或 h", description: "返回上一层子评论，或将焦点切回中间时间线继续对照浏览" },
     BindingHelp { context: "评论分栏", keys: "Esc", description: "返回上一层子评论，顶层按 Esc 收起关闭右侧评论分栏" },
     BindingHelp { context: "推文与评论", keys: "l 或 L 或 Space", description: "点赞 / 取消点赞当前选中推文或评论" },
+    BindingHelp { context: "推文与评论", keys: "x / X", description: "单条翻译或折叠译文 / 全局开关外语自动双语翻译" },
     BindingHelp { context: "推文与评论", keys: "b", description: "加入书签 / 移除书签，同步保存至本地永久 SQLite 库" },
     BindingHelp { context: "推文与评论", keys: "t", description: "转推 / 取消转推当前选中推文" },
     BindingHelp { context: "推文与评论", keys: "c", description: "进入底部输入框撰写新推文" },

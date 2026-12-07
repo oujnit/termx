@@ -259,7 +259,11 @@ async function directFetchGraphql(opName, method, variables, forceReload = false
 
   const features = {};
   for (const name of op.featureNames || []) {
-    features[name] = Boolean(client.switches[name]?.value);
+    if (name === "responsive_web_grok_show_grok_translated_post") {
+      features[name] = true;
+    } else {
+      features[name] = Boolean(client.switches[name]?.value);
+    }
   }
   const fieldToggles = {};
   for (const name of op.fieldNames || []) {
@@ -291,7 +295,7 @@ async function directFetchGraphql(opName, method, variables, forceReload = false
       "x-csrf-token": ct0,
       "x-twitter-active-user": "yes",
       "x-twitter-auth-type": "OAuth2Session",
-      "x-twitter-client-language": "en",
+      "x-twitter-client-language": "zh-cn",
     },
     body,
   });
@@ -517,6 +521,31 @@ function parseTweetObject(rawNode, depth = 0) {
 
   const viewCountRaw = tweet.views?.count;
   const viewCount = viewCountRaw ? Number(viewCountRaw) || 0 : 0;
+  const cleanedText = decodeHtmlEntities(rawText).trim();
+
+  // Extract inline Grok auto-translation when returned directly by X GraphQL
+  let translation = null;
+  let translationSource = null;
+  const grokTr = tweet.grok_translated_post_with_availability;
+  if (grokTr?.is_available && typeof grokTr?.data?.translation === "string") {
+    let trRaw = grokTr.data.translation;
+    const trUrls = grokTr.data?.entities?.urls || urlEntities;
+    for (const u of trUrls) {
+      if (u?.url && u?.expanded_url) {
+        trRaw = trRaw.split(u.url).join(u.expanded_url);
+      }
+    }
+    for (const m of rawMedia) {
+      if (m?.url) {
+        trRaw = trRaw.split(m.url).join("").trimEnd();
+      }
+    }
+    const cleanTr = decodeHtmlEntities(trRaw).trim();
+    if (cleanTr && cleanTr !== cleanedText) {
+      translation = cleanTr;
+      translationSource = "Grok";
+    }
+  }
 
   return {
     id: restId,
@@ -526,7 +555,10 @@ function parseTweetObject(rawNode, depth = 0) {
     author_handle: author.handle,
     author_verified: author.verified,
     created_at: legacy.created_at || "",
-    text: decodeHtmlEntities(rawText).trim(),
+    lang: String(legacy.lang || ""),
+    text: cleanedText,
+    translation,
+    translation_source: translationSource,
     reply_count: Number(legacy.reply_count || 0),
     retweet_count: Number(legacy.retweet_count || 0) + Number(legacy.quote_count || 0),
     like_count: Number(legacy.favorite_count || 0),
@@ -821,6 +853,88 @@ async function dispatchOp(msg) {
       mime: resp.headers.get("content-type") || "image/jpeg",
       base64: arrayBufferToBase64(buf),
     };
+  }
+
+  if (op === "translate") {
+    const tweetId = String(msg.tweet_id || "");
+    const rawText = String(msg.text || "").trim();
+    const targetLang = String(msg.target_lang || "zh-cn");
+
+    // Tier 1: X official native Strato Grok / X translation service
+    if (tweetId) {
+      const tabId = await findOrCreateXTab(false);
+      if (tabId) {
+        const pageRes = await sendToTab(tabId, "translate_tweet", {
+          tweetId,
+          targetLang,
+        });
+        if (pageRes.ok && pageRes.data?.translation) {
+          return {
+            tweet_id: tweetId,
+            translation: decodeHtmlEntities(pageRes.data.translation),
+            source: pageRes.data.source || "Grok",
+          };
+        }
+      }
+
+      const ct0 = await getCt0Cookie();
+      if (ct0) {
+        for (const src of ["X", "Google"]) {
+          try {
+            const path = `/i/api/1.1/strato/column/None/tweetId=${tweetId},destinationLanguage=None,translationSource=Some(${src}),feature=None,timeout=None,onlyCached=None/translation/service/translateTweet`;
+            const resp = await fetch(`https://x.com${path}`, {
+              method: "GET",
+              credentials: "include",
+              headers: {
+                authorization: X_WEB_BEARER,
+                "x-csrf-token": ct0,
+                "x-twitter-active-user": "yes",
+                "x-twitter-auth-type": "OAuth2Session",
+                "x-twitter-client-language": targetLang,
+              },
+            });
+            if (resp.ok) {
+              const data = await resp.json().catch(() => null);
+              if (data && typeof data.translation === "string" && data.translation.trim()) {
+                return {
+                  tweet_id: tweetId,
+                  translation: decodeHtmlEntities(data.translation.trim()),
+                  source: src === "X" ? "Grok" : data.translationSource || "X",
+                };
+              }
+            }
+          } catch (_) {}
+        }
+      }
+    }
+
+    // Tier 2: Chrome built-in lightweight dictionary/translation fallback so cold/quoted posts never fail
+    if (rawText) {
+      const q = encodeURIComponent(rawText);
+      const fallbackUrl = `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=zh-CN&q=${q}`;
+      const resp = await fetch(fallbackUrl);
+      if (resp.ok) {
+        const data = await resp.json().catch(() => null);
+        // Formats: [["译文", "en"]] or ["译文"]
+        let translated = "";
+        if (Array.isArray(data)) {
+          if (Array.isArray(data[0])) {
+            translated = data.map((item) => (Array.isArray(item) ? item[0] : "")).join("");
+          } else if (typeof data[0] === "string") {
+            translated = data[0];
+          }
+        }
+        if (translated.trim()) {
+          return {
+            tweet_id: tweetId,
+            translation: translated.trim(),
+            source: "译",
+          };
+        }
+      }
+    }
+
+    throw new Error("暂时无法获取该推文的译文");
   }
 
   throw new Error(`Unknown bridge op: ${op}`);

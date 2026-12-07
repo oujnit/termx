@@ -52,6 +52,12 @@ impl Store {
                  draft_key TEXT PRIMARY KEY,
                  text TEXT NOT NULL,
                  updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS translations (
+                 tweet_id TEXT PRIMARY KEY,
+                 translation TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
              );",
         )
         .await?;
@@ -105,6 +111,7 @@ impl Store {
             }
         }
 
+        hydrate_translations_in_conn(&conn, &mut out).await;
         Ok(out)
     }
 
@@ -359,6 +366,45 @@ impl Store {
         Ok(drafts)
     }
 
+    pub async fn save_translation(
+        &self,
+        tweet_id: &str,
+        translation: &str,
+        source: &str,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        {
+            let conn = self.conn.lock().await;
+            conn.execute(
+                "INSERT INTO translations (tweet_id, translation, source, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(tweet_id) DO UPDATE SET
+                     translation = excluded.translation,
+                     source = excluded.source,
+                     updated_at = excluded.updated_at",
+                params![tweet_id, translation, source, now],
+            )
+            .await?;
+        }
+        let tr_owned = translation.to_owned();
+        let src_owned = source.to_owned();
+        let _ = self
+            .mutate_cached_tweet(tweet_id, |tw| {
+                tw.translation = Some(tr_owned);
+                tw.translation_source = Some(src_owned);
+            })
+            .await;
+        Ok(())
+    }
+
+    pub async fn hydrate_translations(&self, tweets: &mut [Tweet]) {
+        if tweets.is_empty() {
+            return;
+        }
+        let conn = self.conn.lock().await;
+        hydrate_translations_in_conn(&conn, tweets).await;
+    }
+
     pub async fn search_regex(&self, pattern: &str, limit: usize) -> Result<Vec<Tweet>> {
         let trimmed = pattern.trim();
         if trimmed.is_empty() {
@@ -402,6 +448,7 @@ impl Store {
                 }
             }
         }
+        hydrate_translations_in_conn(&conn, &mut results).await;
         Ok(results)
     }
 }
@@ -416,6 +463,39 @@ async fn upsert_tweets_in_tx(
         let mut item = tw.clone();
         if force_bookmark {
             item.bookmarked = true;
+        }
+        if let Some(tr) = &item.translation
+            && !tr.is_empty()
+        {
+            let src = item.translation_source.as_deref().unwrap_or("Grok");
+            let _ = conn
+                .execute(
+                    "INSERT INTO translations (tweet_id, translation, source, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(tweet_id) DO UPDATE SET
+                         translation = excluded.translation,
+                         source = excluded.source,
+                         updated_at = excluded.updated_at",
+                    params![item.id.as_str(), tr.as_str(), src, now],
+                )
+                .await;
+        }
+        if let Some(q) = &item.quoted
+            && let Some(tr) = &q.translation
+            && !tr.is_empty()
+        {
+            let src = q.translation_source.as_deref().unwrap_or("Grok");
+            let _ = conn
+                .execute(
+                    "INSERT INTO translations (tweet_id, translation, source, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(tweet_id) DO UPDATE SET
+                         translation = excluded.translation,
+                         source = excluded.source,
+                         updated_at = excluded.updated_at",
+                    params![q.id.as_str(), tr.as_str(), src, now],
+                )
+                .await;
         }
         let raw_json = serde_json::to_string(&item)?;
         let bm_flag = i64::from(item.bookmarked);
@@ -464,6 +544,38 @@ async fn prune_excess_tweets(conn: &Connection) -> Result<()> {
         .await?;
     }
     Ok(())
+}
+
+async fn hydrate_translations_in_conn(conn: &Connection, tweets: &mut [Tweet]) {
+    for tw in tweets {
+        if tw.translation.is_none()
+            && let Ok(mut r) = conn
+                .query(
+                    "SELECT translation, source FROM translations WHERE tweet_id = ?1",
+                    params![tw.id.as_str()],
+                )
+                .await
+            && let Ok(Some(row)) = r.next().await
+            && let (Ok(tr), Ok(src)) = (row.get::<String>(0), row.get::<String>(1))
+        {
+            tw.translation = Some(tr);
+            tw.translation_source = Some(src);
+        }
+        if let Some(q) = tw.quoted.as_mut()
+            && q.translation.is_none()
+            && let Ok(mut r) = conn
+                .query(
+                    "SELECT translation, source FROM translations WHERE tweet_id = ?1",
+                    params![q.id.as_str()],
+                )
+                .await
+            && let Ok(Some(row)) = r.next().await
+            && let (Ok(tr), Ok(src)) = (row.get::<String>(0), row.get::<String>(1))
+        {
+            q.translation = Some(tr);
+            q.translation_source = Some(src);
+        }
+    }
 }
 
 #[cfg(test)]
