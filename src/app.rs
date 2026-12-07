@@ -801,13 +801,13 @@ impl AppState {
                 if let Some(q) = &tw.quoted {
                     self.hidden_translations.remove(&q.id);
                 }
-                self.set_status("已展开译文");
+                self.set_status("已切换为译文显示");
             } else {
                 self.hidden_translations.insert(tw.id);
                 if let Some(q) = &tw.quoted {
                     self.hidden_translations.insert(q.id.clone());
                 }
-                self.set_status("已收起该条译文 · 再按 x 展开");
+                self.set_status("已切换为原文显示 · 再按 x 切回译文");
             }
             return Vec::new();
         }
@@ -1380,9 +1380,22 @@ impl AppState {
             }
             (_, Some('y')) => {
                 if let Some(tw) = self.selected_tweet() {
-                    let text = tw.text.clone();
+                    let showing_tr = !self.hidden_translations.contains(&tw.id)
+                        && tw
+                            .translation
+                            .as_ref()
+                            .is_some_and(|t| !t.trim().is_empty());
+                    let text = if showing_tr {
+                        tw.translation.clone().unwrap_or_else(|| tw.text.clone())
+                    } else {
+                        tw.text.clone()
+                    };
                     copy_text_to_clipboard(&text);
-                    self.set_status("已复制推文正文到剪贴板");
+                    self.set_status(if showing_tr {
+                        "已复制当前译文到剪贴板"
+                    } else {
+                        "已复制推文原文到剪贴板"
+                    });
                 }
                 Vec::new()
             }

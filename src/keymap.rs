@@ -127,7 +127,7 @@ pub const HELP_ENTRIES: &[BindingHelp] = &[
     BindingHelp { context: "评论分栏", keys: "Left 或 h", description: "返回上一层子评论，或将焦点切回中间时间线继续对照浏览" },
     BindingHelp { context: "评论分栏", keys: "Esc", description: "返回上一层子评论，顶层按 Esc 收起关闭右侧评论分栏" },
     BindingHelp { context: "推文与评论", keys: "l 或 L 或 Space", description: "点赞 / 取消点赞当前选中推文或评论" },
-    BindingHelp { context: "推文与评论", keys: "x / X", description: "单条翻译或折叠译文 / 全局开关外语自动双语翻译" },
+    BindingHelp { context: "推文与评论", keys: "x / X", description: "在译文与原文之间切换 / 全局开关外语自动翻译" },
     BindingHelp { context: "推文与评论", keys: "b", description: "加入书签 / 移除书签，同步保存至本地永久 SQLite 库" },
     BindingHelp { context: "推文与评论", keys: "t", description: "转推 / 取消转推当前选中推文" },
     BindingHelp { context: "推文与评论", keys: "c", description: "进入底部输入框撰写新推文" },

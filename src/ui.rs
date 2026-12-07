@@ -685,36 +685,41 @@ fn prepare_card(
         ),
     ]));
 
-    let clean_body = crate::model::sanitize_terminal_text(&tw.text);
-    if !clean_body.is_empty() {
-        for row in wrap_cells(&clean_body, text_width) {
+    let shown_main_translation = !hidden_translations.contains(&tw.id)
+        && tw
+            .translation
+            .as_ref()
+            .is_some_and(|t| !t.trim().is_empty());
+
+    if shown_main_translation && let Some(tr) = &tw.translation {
+        let clean_tr = crate::model::sanitize_terminal_text(tr);
+        let tag = match tw.translation_source.as_deref() {
+            Some("Grok") => "Grok译",
+            _ => "译",
+        };
+        let prefix_first = format!("{tag}: ");
+        let prefix_width = prefix_first.width();
+        let pad_next = " ".repeat(prefix_width);
+        let tr_rows = wrap_cells(&clean_tr, text_width.saturating_sub(prefix_width).max(12));
+        for (i, row) in tr_rows.into_iter().enumerate() {
+            let prefix = if i == 0 {
+                prefix_first.clone()
+            } else {
+                pad_next.clone()
+            };
             top_lines.push(Line::from(vec![
                 Span::styled(marker.to_owned(), marker_style),
-                Span::raw(row),
+                Span::styled(prefix, Style::default().fg(MUTED)),
+                Span::styled(row, Style::default().fg(TRANSLATION_COLOR)),
             ]));
         }
-    }
-
-    if !hidden_translations.contains(&tw.id)
-        && let Some(tr) = &tw.translation
-    {
-        let clean_tr = crate::model::sanitize_terminal_text(tr);
-        if !clean_tr.trim().is_empty() {
-            let tag = match tw.translation_source.as_deref() {
-                Some("Grok") => "Grok译",
-                _ => "译",
-            };
-            let tr_rows = wrap_cells(&clean_tr, text_width.saturating_sub(8).max(12));
-            for (i, row) in tr_rows.into_iter().enumerate() {
-                let prefix = if i == 0 {
-                    format!("┊ {tag}: ")
-                } else {
-                    "┊     ".to_owned()
-                };
+    } else {
+        let clean_body = crate::model::sanitize_terminal_text(&tw.text);
+        if !clean_body.is_empty() {
+            for row in wrap_cells(&clean_body, text_width) {
                 top_lines.push(Line::from(vec![
                     Span::styled(marker.to_owned(), marker_style),
-                    Span::styled(prefix, Style::default().fg(MUTED)),
-                    Span::styled(row, Style::default().fg(TRANSLATION_COLOR)),
+                    Span::raw(row),
                 ]));
             }
         }
@@ -733,34 +738,48 @@ fn prepare_card(
             Span::styled(q_header, Style::default().fg(ACCENT)),
             Span::styled(" · e 或点击看原帖", Style::default().fg(MUTED)),
         ]));
-        let q_text = crate::model::sanitize_terminal_text(&q.text);
-        for q_row in wrap_cells(&q_text, text_width.saturating_sub(3))
-            .into_iter()
-            .take(4)
-        {
-            top_lines.push(Line::from(vec![
-                Span::styled(marker.to_owned(), marker_style),
-                Span::styled("│ ", Style::default().fg(MUTED)),
-                Span::styled(q_row, Style::default().fg(Color::Gray)),
-            ]));
-        }
-        if !hidden_translations.contains(&q.id)
-            && let Some(q_tr) = &q.translation
-        {
+
+        let shown_quote_translation = !hidden_translations.contains(&q.id)
+            && q.translation
+                .as_ref()
+                .is_some_and(|t| !t.trim().is_empty());
+
+        if shown_quote_translation && let Some(q_tr) = &q.translation {
             let clean_qtr = crate::model::sanitize_terminal_text(q_tr);
-            if !clean_qtr.trim().is_empty() {
-                for (i, q_row) in wrap_cells(&clean_qtr, text_width.saturating_sub(8).max(12))
-                    .into_iter()
-                    .take(4)
-                    .enumerate()
-                {
-                    let prefix = if i == 0 { "│ 译: " } else { "│     " };
-                    top_lines.push(Line::from(vec![
-                        Span::styled(marker.to_owned(), marker_style),
-                        Span::styled(prefix, Style::default().fg(MUTED)),
-                        Span::styled(q_row, Style::default().fg(TRANSLATION_COLOR)),
-                    ]));
-                }
+            let q_tag = match q.translation_source.as_deref() {
+                Some("Grok") => "Grok译",
+                _ => "译",
+            };
+            let q_first = format!("│ {q_tag}: ");
+            let q_pw = q_first.width();
+            let q_next = format!("│ {}", " ".repeat(q_pw.saturating_sub(2)));
+            for (i, q_row) in wrap_cells(&clean_qtr, text_width.saturating_sub(q_pw).max(12))
+                .into_iter()
+                .take(5)
+                .enumerate()
+            {
+                let prefix = if i == 0 {
+                    q_first.clone()
+                } else {
+                    q_next.clone()
+                };
+                top_lines.push(Line::from(vec![
+                    Span::styled(marker.to_owned(), marker_style),
+                    Span::styled(prefix, Style::default().fg(MUTED)),
+                    Span::styled(q_row, Style::default().fg(TRANSLATION_COLOR)),
+                ]));
+            }
+        } else {
+            let q_text = crate::model::sanitize_terminal_text(&q.text);
+            for q_row in wrap_cells(&q_text, text_width.saturating_sub(3))
+                .into_iter()
+                .take(4)
+            {
+                top_lines.push(Line::from(vec![
+                    Span::styled(marker.to_owned(), marker_style),
+                    Span::styled("│ ", Style::default().fg(MUTED)),
+                    Span::styled(q_row, Style::default().fg(Color::Gray)),
+                ]));
             }
         }
         let q_end = u16::try_from(top_lines.len()).unwrap_or(q_start);
