@@ -274,6 +274,7 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
         frame,
         inner,
         &tweets,
+        None,
         selected.min(tweets.len() - 1),
         focused,
         &mut scroll_top,
@@ -302,10 +303,11 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
         Style::default().fg(MUTED)
     };
 
-    let Some((depth, is_loading, is_loading_more, tweets, selected, mut scroll_top)) =
+    let Some((depth, focal_id, is_loading, is_loading_more, tweets, selected, mut scroll_top)) =
         app.thread_stack.last().map(|t| {
             (
                 app.thread_stack.len(),
+                t.focal_id.clone(),
                 t.loading,
                 t.loading_more,
                 t.tweets.clone(),
@@ -317,10 +319,16 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
         return;
     };
 
+    let focal_author = tweets
+        .iter()
+        .find(|t| t.id == focal_id)
+        .map(|t| format!("@{} · ", t.author_handle))
+        .unwrap_or_default();
+
     let title = if depth > 1 {
-        format!(" 详情与评论 #{depth} · Left 上一层 · Esc 关闭 ")
+        format!(" 引用与上下文 #{depth} · {focal_author}Left 返回上一层 · Esc 关闭 ")
     } else {
-        " 详情与评论 · Left 回列表 · Esc 关闭 ".to_owned()
+        format!(" 详情与评论 · {focal_author}Left 回列表 · Esc 关闭 ")
     };
 
     let bottom_badge = if is_loading {
@@ -356,6 +364,7 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
         frame,
         inner,
         &tweets,
+        Some(focal_id.as_str()),
         selected.min(tweets.len() - 1),
         focused,
         &mut scroll_top,
@@ -381,6 +390,7 @@ fn render_tweet_list(
     frame: &mut Frame<'_>,
     inner: Rect,
     tweets: &[Tweet],
+    focal_id: Option<&str>,
     selected: usize,
     pane_focused: bool,
     scroll_top: &mut usize,
@@ -392,13 +402,20 @@ fn render_tweet_list(
 ) {
     let inline_images = app.config.messages.images.inline();
     let spacing = app.config.messages.spacing;
+    let focal_pos = focal_id.and_then(|fid| tweets.iter().position(|t| t.id == fid));
 
     let card_layouts: Vec<PreparedCard> = tweets
         .iter()
         .enumerate()
         .map(|(idx, tw)| {
+            let role = match focal_pos {
+                Some(fp) if idx < fp => ThreadRole::AncestorContext,
+                Some(fp) if idx == fp => ThreadRole::FocalPost,
+                _ => ThreadRole::Normal,
+            };
             prepare_card(
                 tw,
+                role,
                 idx == selected,
                 pane_focused,
                 inner.width,
@@ -577,8 +594,16 @@ struct PreparedCard {
     total_height: u16,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ThreadRole {
+    Normal,
+    AncestorContext,
+    FocalPost,
+}
+
 fn prepare_card(
     tw: &Tweet,
+    role: ThreadRole,
     selected: bool,
     pane_focused: bool,
     width: u16,
@@ -596,6 +621,25 @@ fn prepare_card(
     let text_width = usize::from(width.saturating_sub(3)).max(10);
 
     let mut top_lines = Vec::new();
+
+    match role {
+        ThreadRole::AncestorContext => {
+            top_lines.push(Line::from(vec![
+                Span::styled(marker.to_owned(), marker_style),
+                Span::styled("↑ 上文对话脉络", Style::default().fg(WARNING)),
+            ]));
+        }
+        ThreadRole::FocalPost => {
+            top_lines.push(Line::from(vec![
+                Span::styled(marker.to_owned(), marker_style),
+                Span::styled(
+                    "◆ 当前查看原帖",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+        ThreadRole::Normal => {}
+    }
 
     if let Some(reposter) = &tw.reposted_by {
         top_lines.push(Line::from(vec![
