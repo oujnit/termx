@@ -3060,12 +3060,83 @@ fn detect_local_http_proxy() -> Option<String> {
     None
 }
 
-fn launch_local_video_player(video_url: &str, author: &str, is_gif: bool) -> anyhow::Result<&'static str> {
-    let proxy = detect_local_http_proxy();
-    let title = format!("@{author} · TermX");
+fn player_ipc_socket_path() -> PathBuf {
+    let raw_user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "user".to_owned());
+    let safe_user: String = raw_user
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(24)
+        .collect();
+    let tag = if safe_user.is_empty() { "user" } else { &safe_user };
+    PathBuf::from(format!("/tmp/termx-player-{tag}.sock"))
+}
+
+#[cfg(unix)]
+fn try_reuse_running_player_ipc(
+    sock_path: &Path,
+    video_url: &str,
+    title: &str,
+    is_gif: bool,
+) -> bool {
+    use std::os::unix::net::UnixStream;
+
+    let Ok(mut stream) = UnixStream::connect(sock_path) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let loop_val = if is_gif { "inf" } else { "no" };
+    let cmds = [
+        serde_json::json!({ "command": ["set_property", "force-media-title", title] }),
+        serde_json::json!({ "command": ["set_property", "loop-file", loop_val] }),
+        serde_json::json!({ "command": ["loadfile", video_url, "replace"] }),
+        serde_json::json!({ "command": ["set_property", "pause", false] }),
+    ];
+    let mut payload = String::new();
+    for c in &cmds {
+        payload.push_str(&c.to_string());
+        payload.push('\n');
+    }
+    if stream.write_all(payload.as_bytes()).is_err() {
+        return false;
+    }
 
     #[cfg(target_os = "macos")]
     {
+        let _ = Command::new("osascript")
+            .args(["-e", "tell application id \"com.colliderli.iina\" to activate"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    true
+}
+
+fn launch_local_video_player(video_url: &str, author: &str, is_gif: bool) -> anyhow::Result<&'static str> {
+    let proxy = detect_local_http_proxy();
+    let title = format!("@{author} · TermX");
+    let sock_path = player_ipc_socket_path();
+    let sock_str = sock_path.to_string_lossy().into_owned();
+
+    #[cfg(unix)]
+    if try_reuse_running_player_ipc(&sock_path, video_url, &title, is_gif) {
+        return Ok("IINA");
+    }
+
+    let _ = std::fs::remove_file(&sock_path);
+
+    #[cfg(target_os = "macos")]
+    {
+        // Clean up any windowless shell IINA left behind from a previous closed TermX video window
+        let _ = Command::new("pkill")
+            .args(["-f", &format!("IINA.*--mpv-input-ipc-server={sock_str}")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
         let mut iina_candidates = vec![PathBuf::from("/Applications/IINA.app/Contents/MacOS/iina-cli")];
         if let Some(home) = std::env::var_os("HOME") {
             iina_candidates.push(PathBuf::from(home).join("Applications/IINA.app/Contents/MacOS/iina-cli"));
@@ -3074,7 +3145,7 @@ fn launch_local_video_player(video_url: &str, author: &str, is_gif: bool) -> any
             if bin.is_file() {
                 let mut cmd = Command::new(bin);
                 cmd.arg("--no-stdin")
-                    .arg("--separate-windows")
+                    .arg(format!("--mpv-input-ipc-server={sock_str}"))
                     .arg(format!("--mpv-force-media-title={title}"));
                 if is_gif {
                     cmd.arg("--mpv-loop-file=inf");
@@ -3097,7 +3168,8 @@ fn launch_local_video_player(video_url: &str, author: &str, is_gif: bool) -> any
     // Fallback 1: mpv in PATH
     {
         let mut cmd = Command::new("mpv");
-        cmd.arg(format!("--force-media-title={title}"));
+        cmd.arg(format!("--input-ipc-server={sock_str}"))
+            .arg(format!("--force-media-title={title}"));
         if is_gif {
             cmd.arg("--loop-file=inf");
         }
