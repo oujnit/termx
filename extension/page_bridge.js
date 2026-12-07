@@ -2,6 +2,9 @@
 // Extracts live GraphQL operation definitions, feature switches, and X's native
 // x-client-transaction-id generator directly from loaded Webpack modules.
 (() => {
+  if (window.__TERMX_PAGE_BRIDGE_V3__) return;
+  window.__TERMX_PAGE_BRIDGE_V3__ = true;
+
   const CHANNEL_REQ = "termx.bridge.req.v3";
   const CHANNEL_RES = "termx.bridge.res.v3";
   const X_WEB_BEARER =

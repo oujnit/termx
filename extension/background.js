@@ -4,6 +4,7 @@
 
 const HOST_NAME = "dev.termx.bridge";
 const ALARM_NAME = "termx-native-keepalive";
+const EXTENSION_VERSION = chrome.runtime.getManifest?.()?.version || "0.4.2";
 const X_WEB_BEARER =
   "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
 
@@ -836,16 +837,29 @@ function arrayBufferToBase64(buffer) {
 async function dispatchOp(msg) {
   const op = msg.op;
 
+  if (op === "reload_extension") {
+    setTimeout(() => {
+      try {
+        chrome.runtime.reload();
+      } catch (_) {}
+    }, 60);
+    return { reloading: true, previous_version: EXTENSION_VERSION };
+  }
+
   if (op === "ping" || op === "me") {
     const ct0 = await getCt0Cookie();
     if (!ct0) {
-      return { signed_in: false, viewer: null };
+      return { signed_in: false, viewer: null, extension_version: EXTENSION_VERSION };
     }
     try {
       const client = await ensureDirectClient(false);
-      return { signed_in: true, viewer: client.viewer };
+      return { signed_in: true, viewer: client.viewer, extension_version: EXTENSION_VERSION };
     } catch {
-      return { signed_in: true, viewer: directClient?.viewer || null };
+      return {
+        signed_in: true,
+        viewer: directClient?.viewer || null,
+        extension_version: EXTENSION_VERSION,
+      };
     }
   }
 

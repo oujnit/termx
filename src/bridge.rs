@@ -18,6 +18,7 @@ use crate::model::{BridgeCommand, FeedKind, Tweet, UserProfile, Viewer, WorkerEv
 use crate::store::Store;
 
 pub const EXTENSION_ID: &str = "gjcgohbobigfnbjbgcdihndfcdnjonoj";
+pub const EXPECTED_EXTENSION_VERSION: &str = "0.4.2";
 pub const HOST_NAME: &str = "dev.termx.bridge";
 pub const DEFAULT_BRIDGE_PORT: u16 = 17472;
 
@@ -148,8 +149,42 @@ pub struct StatusReport {
     pub bridge_listening: bool,
     pub signed_in: bool,
     pub viewer: Option<Viewer>,
+    pub extension_version: Option<String>,
     pub latency_ms: Option<u64>,
     pub error: Option<String>,
+}
+
+/// Attempts to hot-reload the running Chrome extension over the active bridge port.
+/// Returns `None` if the bridge port is offline, `Some(true)` if hot-reload was accepted,
+/// or `Some(false)` if an older pre-0.4.2 extension is still loaded in Chrome memory.
+pub async fn request_extension_reload() -> Option<bool> {
+    let port = bridge_port();
+    let stream = tokio::time::timeout(
+        Duration::from_millis(1200),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    let (mut reader, mut writer) = stream.into_split();
+    let req = json!({ "id": 1, "op": "reload_extension" });
+    write_frame(&mut writer, &serde_json::to_vec(&req).ok()?)
+        .await
+        .ok()?;
+
+    match tokio::time::timeout(Duration::from_secs(3), read_frame(&mut reader)).await {
+        Ok(Ok(Some(bytes))) => {
+            let val = serde_json::from_slice::<Value>(&bytes).ok()?;
+            if val.get("ok").and_then(Value::as_bool) == Some(true) {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                Some(true)
+            } else {
+                Some(false)
+            }
+        }
+        _ => Some(false),
+    }
 }
 
 pub async fn check_status() -> StatusReport {
@@ -167,6 +202,7 @@ pub async fn check_status() -> StatusReport {
                 bridge_listening: false,
                 signed_in: false,
                 viewer: None,
+                extension_version: None,
                 latency_ms: None,
                 error: Some(format!(
                     "未检测到 Chrome 桥接监听端口 127.0.0.1:{port}，请确认已在 Chrome 加载扩展并保持 Chrome 运行"
@@ -183,6 +219,7 @@ pub async fn check_status() -> StatusReport {
             bridge_listening: true,
             signed_in: false,
             viewer: None,
+            extension_version: None,
             latency_ms: None,
             error: Some(format!("发送探测请求失败: {err:#}")),
         };
@@ -197,18 +234,33 @@ pub async fn check_status() -> StatusReport {
                     .get("viewer")
                     .and_then(|v| serde_json::from_value::<Viewer>(v.clone()).ok())
                     .filter(|v| !v.handle.is_empty() || !v.id.is_empty());
+                let extension_version = res
+                    .get("extension_version")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let version_warning = match extension_version.as_deref() {
+                    Some(v) if v == EXPECTED_EXTENSION_VERSION => None,
+                    Some(v) => Some(format!(
+                        "Chrome 内存中扩展版本为 v{v}，预期 v{EXPECTED_EXTENSION_VERSION}，请在 chrome://extensions 刷新 TermX 或重启 Chrome"
+                    )),
+                    None => Some(format!(
+                        "Chrome 内存中仍运行着旧版扩展进程，尚未加载最新 v{EXPECTED_EXTENSION_VERSION}，请在 chrome://extensions 点击 TermX 刷新图标或按 Cmd+Q 重启一次 Chrome"
+                    )),
+                };
                 StatusReport {
                     bridge_listening: true,
                     signed_in,
                     viewer,
+                    extension_version,
                     latency_ms: Some(started.elapsed().as_millis() as u64),
-                    error: None,
+                    error: version_warning,
                 }
             }
             Ok(val) => StatusReport {
                 bridge_listening: true,
                 signed_in: false,
                 viewer: None,
+                extension_version: None,
                 latency_ms: Some(started.elapsed().as_millis() as u64),
                 error: val
                     .get("error")
@@ -220,6 +272,7 @@ pub async fn check_status() -> StatusReport {
                 bridge_listening: true,
                 signed_in: false,
                 viewer: None,
+                extension_version: None,
                 latency_ms: None,
                 error: Some(format!("Invalid bridge response JSON: {err}")),
             },
@@ -228,6 +281,7 @@ pub async fn check_status() -> StatusReport {
             bridge_listening: true,
             signed_in: false,
             viewer: None,
+            extension_version: None,
             latency_ms: None,
             error: Some("等待 Chrome 扩展响应超时".to_owned()),
         },
@@ -1019,10 +1073,20 @@ async fn probe_and_report(conn: &mut RpcConnection, events: &mpsc::Sender<Worker
                     .get("viewer")
                     .and_then(|v| serde_json::from_value::<Viewer>(v.clone()).ok())
                     .filter(|v| !v.handle.is_empty() || !v.id.is_empty());
-                let msg = if signed_in {
-                    None
-                } else {
+                let ext_ver = val.get("extension_version").and_then(Value::as_str);
+                let msg = if !signed_in {
                     Some("请在 Chrome 中登录 https://x.com".to_owned())
+                } else if ext_ver.is_none() {
+                    Some(format!(
+                        "Chrome 内存中仍是旧版扩展，请在 chrome://extensions 刷新 TermX 或按 Cmd+Q 重启一次 Chrome 以启用 v{EXPECTED_EXTENSION_VERSION}"
+                    ))
+                } else if ext_ver != Some(EXPECTED_EXTENSION_VERSION) {
+                    let _ = conn.call(json!({ "op": "reload_extension" })).await;
+                    Some(format!(
+                        "正在自动热重载 Chrome 扩展至 v{EXPECTED_EXTENSION_VERSION}…"
+                    ))
+                } else {
+                    None
                 };
                 let _ = events
                     .send(WorkerEvent::BridgeStatus {

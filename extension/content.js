@@ -5,7 +5,11 @@
   const pending = new Map();
   let seq = 1;
 
-  window.addEventListener("message", (event) => {
+  function onWindowMessage(event) {
+    if (!chrome.runtime?.id) {
+      window.removeEventListener("message", onWindowMessage);
+      return;
+    }
     if (event.source !== window || !event.data || event.data.channel !== CHANNEL_RES) {
       return;
     }
@@ -19,7 +23,9 @@
     } else {
       resolver.resolve({ ok: false, error: error || "Page bridge error" });
     }
-  });
+  }
+
+  window.addEventListener("message", onWindowMessage);
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || message.target !== "termx-page-v3") {

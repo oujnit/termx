@@ -76,20 +76,41 @@ async fn main() -> Result<()> {
         }
         CliCommand::ExtensionInstall => {
             let report = bridge::install_extension()?;
-            println!("✓ 已导出 Chrome 桥接插件至:\n  {}", report.extension_dir.display());
+            println!("✓ 已导出 Chrome 桥接插件 v{} 至:\n  {}", bridge::EXPECTED_EXTENSION_VERSION, report.extension_dir.display());
             println!("✓ 已注册 Native Messaging 宿主至:");
             for p in &report.host_manifests {
                 println!("  {}", p.display());
             }
-            println!(
-                "\n下一步只需在 Chrome 中执行一次:\n  1. 地址栏打开 chrome://extensions\n  2. 打开右上角「开发者模式」\n  3. 点击「加载已解压的扩展程序」，选择目录:\n     {}\n  4. 确保已在 Chrome 登录 https://x.com，随后运行 `tx` 即可！",
-                report.extension_dir.display()
-            );
+            match bridge::request_extension_reload().await {
+                Some(true) => {
+                    println!(
+                        "\n✓ 已自动通知正在运行的 Chrome 热重载扩展至 v{}，无需手动刷新！",
+                        bridge::EXPECTED_EXTENSION_VERSION
+                    );
+                }
+                Some(false) => {
+                    println!(
+                        "\n⚠ 检测到 Chrome 内存中仍驻留着旧版扩展进程，请执行以下任一操作使其立即加载新版本:\n  - 方式一: 在 Chrome 打开 chrome://extensions，点击 TermX Browser Bridge 右下角的刷新图标\n  - 方式二: 按 Cmd+Q 彻底退出并重新打开一次 Chrome"
+                    );
+                }
+                None => {
+                    println!(
+                        "\n下一步只需在 Chrome 中执行一次:\n  1. 地址栏打开 chrome://extensions\n  2. 打开右上角「开发者模式」\n  3. 点击「加载已解压的扩展程序」，选择目录:\n     {}\n  4. 确保已在 Chrome 登录 https://x.com，随后运行 `tx` 即可！",
+                        report.extension_dir.display()
+                    );
+                }
+            }
             Ok(())
         }
         CliCommand::ExtensionStatus => {
             let st = bridge::check_status().await;
             println!("桥接监听: {}", if st.bridge_listening { "在线" } else { "未连接" });
+            if st.bridge_listening {
+                match st.extension_version.as_deref() {
+                    Some(v) => println!("扩展版本: v{v} · 预期 v{}", bridge::EXPECTED_EXTENSION_VERSION),
+                    None => println!("扩展版本: 旧版内存进程 · 预期 v{}", bridge::EXPECTED_EXTENSION_VERSION),
+                }
+            }
             println!("登录状态: {}", if st.signed_in { "已登录 x.com" } else { "未检测到登录" });
             if let Some(v) = st.viewer {
                 println!("当前账号: {} (@{})", v.name, v.handle);
