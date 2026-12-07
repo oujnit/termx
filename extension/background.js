@@ -680,6 +680,125 @@ function normalizeTimeline(rootJson) {
   };
 }
 
+function base64ToUint8Array(b64) {
+  const binary = atob(b64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function uploadSingleMedia({ base64, mime }) {
+  const ct0 = await getCt0Cookie();
+  if (!ct0) {
+    throw new Error("Chrome 中尚未登录 x.com，无法上传图片");
+  }
+  const bytes = base64ToUint8Array(base64);
+  if (bytes.byteLength === 0) {
+    throw new Error("待上传图片数据为空");
+  }
+  const mediaType = mime || "image/png";
+  const category = mediaType === "image/gif" ? "tweet_gif" : "tweet_image";
+  const baseHeaders = {
+    authorization: X_WEB_BEARER,
+    "x-csrf-token": ct0,
+    "x-twitter-active-user": "yes",
+    "x-twitter-auth-type": "OAuth2Session",
+  };
+
+  // 1. INIT (always read media_id_string to avoid JS 64-bit integer precision loss!)
+  const initParams = new URLSearchParams({
+    command: "INIT",
+    total_bytes: String(bytes.byteLength),
+    media_type: mediaType,
+    media_category: category,
+  });
+  const initResp = await fetch(`https://upload.x.com/i/media/upload.json?${initParams}`, {
+    method: "POST",
+    credentials: "include",
+    headers: baseHeaders,
+  });
+  const initJson = await initResp.json().catch(() => null);
+  if (!initResp.ok || !initJson?.media_id_string) {
+    const errMsg =
+      initJson?.errors?.[0]?.message || initJson?.error || `HTTP ${initResp.status}`;
+    throw new Error(`图片上传初始化失败: ${errMsg}`);
+  }
+  const mediaId = String(initJson.media_id_string);
+
+  // 2. APPEND (4 MiB segments)
+  const CHUNK_SIZE = 4 * 1024 * 1024;
+  let segIndex = 0;
+  for (let offset = 0; offset < bytes.byteLength; offset += CHUNK_SIZE) {
+    const slice = bytes.subarray(offset, Math.min(offset + CHUNK_SIZE, bytes.byteLength));
+    const form = new FormData();
+    form.append("media", new Blob([slice], { type: "application/octet-stream" }), "blob");
+    const appendParams = new URLSearchParams({
+      command: "APPEND",
+      media_id: mediaId,
+      segment_index: String(segIndex),
+    });
+    const appendResp = await fetch(
+      `https://upload.x.com/i/media/upload.json?${appendParams}`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: baseHeaders,
+        body: form,
+      }
+    );
+    if (!appendResp.ok) {
+      const txt = await appendResp.text().catch(() => "");
+      throw new Error(`图片分片上传失败 (HTTP ${appendResp.status}): ${txt.slice(0, 120)}`);
+    }
+    segIndex += 1;
+  }
+
+  // 3. FINALIZE
+  const finParams = new URLSearchParams({
+    command: "FINALIZE",
+    media_id: mediaId,
+  });
+  const finResp = await fetch(`https://upload.x.com/i/media/upload.json?${finParams}`, {
+    method: "POST",
+    credentials: "include",
+    headers: baseHeaders,
+  });
+  const finJson = await finResp.json().catch(() => null);
+  if (!finResp.ok) {
+    const errMsg =
+      finJson?.errors?.[0]?.message || finJson?.error || `HTTP ${finResp.status}`;
+    throw new Error(`图片上传完成确认失败: ${errMsg}`);
+  }
+
+  // 4. Optional async STATUS polling (e.g. for animated GIFs)
+  let proc = finJson?.processing_info;
+  let polls = 0;
+  while (proc && proc.state && proc.state !== "succeeded" && polls < 20) {
+    if (proc.state === "failed") {
+      throw new Error(proc.error?.message || "X 服务端处理图片失败");
+    }
+    const waitSec = Math.min(Math.max(Number(proc.check_after_secs) || 1, 1), 4);
+    await new Promise((r) => setTimeout(r, waitSec * 1000));
+    const stParams = new URLSearchParams({
+      command: "STATUS",
+      media_id: mediaId,
+    });
+    const stResp = await fetch(`https://upload.x.com/i/media/upload.json?${stParams}`, {
+      method: "GET",
+      credentials: "include",
+      headers: baseHeaders,
+    });
+    const stJson = await stResp.json().catch(() => null);
+    proc = stJson?.processing_info;
+    polls += 1;
+  }
+
+  return mediaId;
+}
+
 function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
   const chunkSize = 0x8000;
@@ -850,12 +969,30 @@ async function dispatchOp(msg) {
 
   if (op === "post_tweet") {
     const text = String(msg.text || "").trim();
-    if (!text) throw new Error("推文内容不能为空");
+    const attachments = Array.isArray(msg.attachments) ? msg.attachments.slice(0, 4) : [];
+    if (!text && attachments.length === 0) {
+      throw new Error("推文文字与图片不能同时为空");
+    }
+
+    const mediaEntities = [];
+    for (const att of attachments) {
+      if (att && att.base64) {
+        const mediaId = await uploadSingleMedia({
+          base64: att.base64,
+          mime: att.mime || "image/png",
+        });
+        mediaEntities.push({
+          media_id: mediaId,
+          tagged_users: [],
+        });
+      }
+    }
+
     const vars = {
       tweet_text: text,
       dark_request: false,
       media: {
-        media_entities: [],
+        media_entities: mediaEntities,
         possibly_sensitive: false,
       },
       semantic_annotation_ids: [],

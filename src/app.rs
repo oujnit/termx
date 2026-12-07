@@ -14,9 +14,10 @@ use yazi_tty::{TTY, sequence::SetClipboard};
 
 use crate::input::TextInput;
 use crate::keymap::UserConfig;
-use crate::media::MediaSlot;
+use crate::media::{MediaSlot, MediaSource};
 use crate::model::{
-    BridgeCommand, FeedKind, Tweet, UserProfile, Viewer, WorkerEvent, sanitize_terminal_line,
+    BridgeCommand, FeedKind, StagedMedia, Tweet, UserProfile, Viewer, WorkerEvent,
+    sanitize_terminal_line,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,10 +93,10 @@ pub enum Overlay {
         request_id: u64,
     },
     ImagePreview {
-        urls: Vec<String>,
+        sources: Vec<MediaSource>,
         index: usize,
-        author_handle: String,
-        tweet_id: String,
+        title_prefix: String,
+        staged_mode: bool,
     },
     Help {
         filter: TextInput,
@@ -111,6 +112,9 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("post", "撰写一条新推文"),
     ("reply", "回复当前选中的推文或评论"),
     ("quote", "引用转发当前选中的推文"),
+    ("paste", "将系统剪贴板里的截图或图片粘贴到待发框"),
+    ("attach ", "添加本地图片文件至待发框，例如 :attach ~/pic.png"),
+    ("clear-media", "清空当前待发框中的所有已挂载图片"),
     ("like", "点赞或取消点赞选中推文"),
     ("bookmark", "收藏或取消收藏选中推文"),
     ("retweet", "转推或取消转推选中推文"),
@@ -137,6 +141,7 @@ pub struct AppState {
 
     pub compose_target: ComposeTarget,
     pub compose_input: TextInput,
+    pub compose_media: Vec<StagedMedia>,
     pub posting: bool,
     pub drafts: HashMap<String, String>,
 
@@ -221,6 +226,7 @@ impl AppState {
             overlay: Overlay::None,
             compose_target: ComposeTarget::NewPost,
             compose_input: TextInput::new(),
+            compose_media: Vec::new(),
             posting: false,
             drafts: HashMap::new(),
             config,
@@ -625,6 +631,7 @@ impl AppState {
                 self.posting = false;
                 let draft_key = self.compose_target.draft_key();
                 self.compose_input.clear();
+                self.compose_media.clear();
                 self.drafts.remove(&draft_key);
                 out.push(BridgeCommand::SaveDraft {
                     key: draft_key,
@@ -855,6 +862,32 @@ impl AppState {
             _ => return Vec::new(),
         }
 
+        // Check if the pasted payload (e.g. Finder drag-and-drop or Cmd-C file paste)
+        // resolves to one or more existing local image files!
+        let image_paths = extract_pasted_image_paths(text);
+        if !image_paths.is_empty() {
+            if self.focus != Focus::Compose {
+                if self.selected_tweet().is_some() {
+                    self.begin_reply();
+                } else {
+                    self.begin_new_post();
+                }
+            }
+            let mut added = 0_usize;
+            for p in image_paths {
+                if self.attach_local_image(&p).is_ok() {
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                self.set_status(format!(
+                    "已添加 {added} 张图片 ({}/4) · Ctrl-O 预览 · Ctrl-D 移除",
+                    self.compose_media.len()
+                ));
+            }
+            return Vec::new();
+        }
+
         if self.focus == Focus::Compose {
             self.compose_input.insert_str(&clean);
             return self.persist_active_draft();
@@ -1047,6 +1080,13 @@ impl AppState {
         {
             self.open_local_search();
             return Vec::new();
+        }
+        if (key.modifiers.contains(Modifiers::CONTROL)
+            || key.modifiers.contains(Modifiers::SUPER)
+            || key.modifiers.contains(Modifiers::ALT))
+            && matches!(key.code, KeyCode::Char('v' | 'V'))
+        {
+            return self.paste_system_clipboard();
         }
 
         let mut utf8_buf = [0_u8; 4];
@@ -1329,12 +1369,38 @@ impl AppState {
             let cmds = self.persist_active_draft();
             if !matches!(self.compose_target, ComposeTarget::NewPost)
                 && self.compose_input.is_empty()
+                && self.compose_media.is_empty()
             {
                 self.compose_target = ComposeTarget::NewPost;
             }
             self.focus = self.last_content_focus;
-            self.set_status("已退出编辑并保存本地草稿");
+            self.set_status("已退出编辑并保留草稿");
             return cmds;
+        }
+
+        // Ctrl-V / Cmd-V / Alt-V reads system clipboard (images, file paths, or text)
+        if (key.modifiers.contains(Modifiers::CONTROL)
+            || key.modifiers.contains(Modifiers::SUPER)
+            || key.modifiers.contains(Modifiers::ALT))
+            && matches!(key.code, KeyCode::Char('v' | 'V'))
+        {
+            return self.paste_system_clipboard();
+        }
+
+        // Ctrl-O opens fullscreen HD preview of staged attachments
+        if key.modifiers.contains(Modifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('o' | 'O'))
+        {
+            self.open_staged_media_preview();
+            return Vec::new();
+        }
+
+        // Ctrl-D removes the last staged image attachment
+        if key.modifiers.contains(Modifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('d' | 'D'))
+        {
+            self.pop_staged_media();
+            return Vec::new();
         }
 
         if (key.modifiers.contains(Modifiers::CONTROL)
@@ -1424,26 +1490,54 @@ impl AppState {
                 Vec::new()
             }
             Overlay::ImagePreview {
-                urls,
+                sources,
                 index,
-                tweet_id: _,
-                author_handle: _,
+                title_prefix: _,
+                staged_mode,
             } => {
+                let is_staged = *staged_mode;
                 match key.code {
                     KeyCode::Escape | KeyCode::Char('q' | 'o') => {
                         self.overlay = Overlay::None;
                     }
                     KeyCode::Right | KeyCode::Char(']' | 'l' | 'j') => {
-                        if *index + 1 < urls.len() {
+                        if *index + 1 < sources.len() {
                             *index += 1;
                         }
                     }
                     KeyCode::Left | KeyCode::Char('[' | 'h' | 'k') => {
                         *index = index.saturating_sub(1);
                     }
+                    KeyCode::Char('d' | 'D') if is_staged => {
+                        let remove_idx = (*index).min(self.compose_media.len().saturating_sub(1));
+                        if remove_idx < self.compose_media.len() {
+                            let removed = self.compose_media.remove(remove_idx);
+                            if removed.is_temp {
+                                let _ = std::fs::remove_file(&removed.path);
+                            }
+                            if self.compose_media.is_empty() {
+                                self.overlay = Overlay::None;
+                            } else {
+                                sources.remove(remove_idx);
+                                if *index >= sources.len() {
+                                    *index = sources.len() - 1;
+                                }
+                            }
+                            self.set_status("已移除该待发图片");
+                        }
+                    }
                     KeyCode::Char('O') => {
-                        if let Some(url) = urls.get(*index).cloned() {
-                            return self.reveal_url_in_finder(&url);
+                        if let Some(src) = sources.get(*index).cloned() {
+                            match src {
+                                MediaSource::Url(url) => return self.reveal_url_in_finder(&url),
+                                MediaSource::File(path) => {
+                                    reveal_path(&path);
+                                    self.set_status(format!(
+                                        "已在文件管理器中定位: {}",
+                                        path.display()
+                                    ));
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -1590,6 +1684,42 @@ impl AppState {
         }
         if cmd == "quote" {
             self.begin_quote();
+            return Vec::new();
+        }
+        if cmd == "paste" {
+            return self.paste_system_clipboard();
+        }
+        if cmd == "clear-media" {
+            self.clear_all_staged_media();
+            return Vec::new();
+        }
+        if cmd == "preview" {
+            if !self.compose_media.is_empty() {
+                self.open_staged_media_preview();
+            } else {
+                self.open_image_preview();
+            }
+            return Vec::new();
+        }
+        if let Some(rest) = cmd.strip_prefix("attach ") {
+            let raw_path = rest.trim();
+            if !raw_path.is_empty() {
+                if self.focus != Focus::Compose {
+                    if self.selected_tweet().is_some() {
+                        self.begin_reply();
+                    } else {
+                        self.begin_new_post();
+                    }
+                }
+                let expanded = expand_tilde_path(raw_path);
+                match self.attach_local_image(&expanded) {
+                    Ok(()) => self.set_status(format!(
+                        "已挂载图片 ({}/4) · Ctrl-O 预览 · Ctrl-D 移除",
+                        self.compose_media.len()
+                    )),
+                    Err(err) => self.set_status(format!("挂载图片失败: {err}")),
+                }
+            }
             return Vec::new();
         }
         if cmd == "like" {
@@ -2017,8 +2147,8 @@ impl AppState {
             return Vec::new();
         }
         let text = self.compose_input.value().trim().to_owned();
-        if text.is_empty() {
-            self.set_status("内容为空，请输入文字后再发送");
+        if text.is_empty() && self.compose_media.is_empty() {
+            self.set_status("内容为空，请输入文字或粘贴图片后再发送");
             return Vec::new();
         }
         self.posting = true;
@@ -2027,12 +2157,173 @@ impl AppState {
             ComposeTarget::Reply { tweet_id, .. } => (Some(tweet_id.clone()), None),
             ComposeTarget::Quote { permalink, .. } => (None, Some(permalink.clone())),
         };
-        self.set_status("正在通过 Chrome 桥接发布…");
+        if self.compose_media.is_empty() {
+            self.set_status("正在通过 Chrome 桥接发布…");
+        } else {
+            self.set_status(format!(
+                "正在上传 {} 张图片并发布推文…",
+                self.compose_media.len()
+            ));
+        }
         vec![BridgeCommand::PostTweet {
             text,
             reply_to_id,
             quote_url,
+            attachments: self.compose_media.clone(),
         }]
+    }
+
+    fn paste_system_clipboard(&mut self) -> Vec<BridgeCommand> {
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            self.set_status("无法访问系统剪贴板");
+            return Vec::new();
+        };
+
+        // 1. Priority: Native bitmap image in clipboard (e.g. screenshot)
+        if let Ok(img) = cb.get_image() {
+            if self.compose_media.len() >= 4 {
+                self.set_status("单条推文最多只能附带 4 张图片");
+                return Vec::new();
+            }
+            match save_clipboard_rgba_image(img.width, img.height, img.bytes.into_owned()) {
+                Ok(staged) => {
+                    if self.focus != Focus::Compose {
+                        if self.selected_tweet().is_some() {
+                            self.begin_reply();
+                        } else {
+                            self.begin_new_post();
+                        }
+                    }
+                    self.compose_media.push(staged);
+                    self.set_status(format!(
+                        "已粘贴剪贴板截图 ({}/4) · Ctrl-O 预览 · Ctrl-D 移除",
+                        self.compose_media.len()
+                    ));
+                }
+                Err(err) => {
+                    self.set_status(format!("处理剪贴板图片失败: {err}"));
+                }
+            }
+            return Vec::new();
+        }
+
+        // 2. Fallback: Clipboard text (check for copied image paths first, else plain text)
+        if let Ok(text) = cb.get_text() {
+            let paths = extract_pasted_image_paths(&text);
+            if !paths.is_empty() {
+                if self.focus != Focus::Compose {
+                    if self.selected_tweet().is_some() {
+                        self.begin_reply();
+                    } else {
+                        self.begin_new_post();
+                    }
+                }
+                let mut added = 0_usize;
+                for p in paths {
+                    if self.attach_local_image(&p).is_ok() {
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    self.set_status(format!(
+                        "已粘贴 {added} 张图片 ({}/4) · Ctrl-O 预览 · Ctrl-D 移除",
+                        self.compose_media.len()
+                    ));
+                }
+                return Vec::new();
+            }
+
+            if self.focus == Focus::Compose {
+                let clean = crate::model::sanitize_terminal_text(&text);
+                self.compose_input.insert_str(&clean);
+                return self.persist_active_draft();
+            }
+        }
+
+        self.set_status("剪贴板中没有检测到图片或文字");
+        Vec::new()
+    }
+
+    fn attach_local_image(&mut self, path: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.compose_media.len() < 4,
+            "单条推文最多支持 4 张图片"
+        );
+        anyhow::ensure!(path.is_file(), "文件不存在: {}", path.display());
+        let meta = std::fs::metadata(path)?;
+        let mime = guess_supported_image_mime(path)
+            .ok_or_else(|| anyhow::anyhow!("仅支持 PNG / JPG / WebP / GIF 图片格式"))?;
+        let max_size = if mime == "image/gif" {
+            15 * 1024 * 1024
+        } else {
+            5 * 1024 * 1024
+        };
+        if meta.len() > max_size && mime != "image/gif" {
+            // Transparently transcode oversized static images (>5 MiB) to JPEG so upload succeeds!
+            let transcoded = transcode_oversized_image_to_jpeg(path)?;
+            self.compose_media.push(transcoded);
+            return Ok(());
+        }
+        anyhow::ensure!(
+            meta.len() <= max_size,
+            "图片大小超过 X 上限 ({} MiB)",
+            max_size / (1024 * 1024)
+        );
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image")
+            .to_owned();
+        self.compose_media.push(StagedMedia {
+            path: path.to_path_buf(),
+            mime: mime.to_owned(),
+            label,
+            size_bytes: meta.len(),
+            is_temp: false,
+        });
+        Ok(())
+    }
+
+    fn pop_staged_media(&mut self) {
+        if let Some(removed) = self.compose_media.pop() {
+            if removed.is_temp {
+                let _ = std::fs::remove_file(&removed.path);
+            }
+            self.set_status(format!(
+                "已移除图片 {} · 剩余 {}/4",
+                removed.label,
+                self.compose_media.len()
+            ));
+        } else {
+            self.set_status("当前没有待发图片");
+        }
+    }
+
+    fn clear_all_staged_media(&mut self) {
+        for item in self.compose_media.drain(..) {
+            if item.is_temp {
+                let _ = std::fs::remove_file(&item.path);
+            }
+        }
+        self.set_status("已清空所有待发图片");
+    }
+
+    fn open_staged_media_preview(&mut self) {
+        if self.compose_media.is_empty() {
+            self.set_status("当前没有待发图片可预览");
+            return;
+        }
+        let sources = self
+            .compose_media
+            .iter()
+            .map(|m| MediaSource::File(m.path.clone()))
+            .collect();
+        self.overlay = Overlay::ImagePreview {
+            sources,
+            index: 0,
+            title_prefix: "待发图片预览".to_owned(),
+            staged_mode: true,
+        };
     }
 
     fn open_local_search(&mut self) {
@@ -2061,10 +2352,10 @@ impl AppState {
             return;
         }
         self.overlay = Overlay::ImagePreview {
-            urls,
+            sources: urls.into_iter().map(MediaSource::Url).collect(),
             index: 0,
-            author_handle: tw.author_handle.clone(),
-            tweet_id: tw.id.clone(),
+            title_prefix: format!("@{}", tw.author_handle),
+            staged_mode: false,
         };
     }
 
@@ -2231,4 +2522,141 @@ fn open_url_in_system(url: &str) {
     {
         let _ = Command::new("xdg-open").arg(url).spawn();
     }
+}
+
+fn guess_supported_image_mime(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn staged_temp_dir() -> anyhow::Result<PathBuf> {
+    let base = crate::bridge::app_data_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join("staged");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn save_clipboard_rgba_image(
+    width: usize,
+    height: usize,
+    rgba_bytes: Vec<u8>,
+) -> anyhow::Result<StagedMedia> {
+    let w = u32::try_from(width)?;
+    let h = u32::try_from(height)?;
+    let rgba = image::RgbaImage::from_raw(w, h, rgba_bytes)
+        .ok_or_else(|| anyhow::anyhow!("无效的剪贴板 RGBA 缓冲区尺寸"))?;
+    let dyn_img = image::DynamicImage::ImageRgba8(rgba);
+
+    let mut encoded = Vec::new();
+    dyn_img.write_to(
+        &mut std::io::Cursor::new(&mut encoded),
+        image::ImageFormat::Png,
+    )?;
+
+    let (ext, mime, final_bytes) = if encoded.len() <= 4_800_000 {
+        ("png", "image/png", encoded)
+    } else {
+        let mut jpg = Vec::new();
+        image::DynamicImage::ImageRgb8(dyn_img.to_rgb8()).write_to(
+            &mut std::io::Cursor::new(&mut jpg),
+            image::ImageFormat::Jpeg,
+        )?;
+        ("jpg", "image/jpeg", jpg)
+    };
+
+    let dir = staged_temp_dir()?;
+    let stamp = chrono::Utc::now().timestamp_millis();
+    let filename = format!("clip-{stamp}.{ext}");
+    let path = dir.join(&filename);
+    std::fs::write(&path, &final_bytes)?;
+    let size_bytes = u64::try_from(final_bytes.len()).unwrap_or(0);
+
+    Ok(StagedMedia {
+        path,
+        mime: mime.to_owned(),
+        label: format!("剪贴板截图 ({w}×{h})"),
+        size_bytes,
+        is_temp: true,
+    })
+}
+
+fn transcode_oversized_image_to_jpeg(path: &Path) -> anyhow::Result<StagedMedia> {
+    let img = image::open(path)?;
+    let mut jpg = Vec::new();
+    image::DynamicImage::ImageRgb8(img.to_rgb8()).write_to(
+        &mut std::io::Cursor::new(&mut jpg),
+        image::ImageFormat::Jpeg,
+    )?;
+    anyhow::ensure!(
+        jpg.len() <= 5 * 1024 * 1024,
+        "图片转码后仍超过 5 MiB 上限"
+    );
+    let dir = staged_temp_dir()?;
+    let stamp = chrono::Utc::now().timestamp_millis();
+    let out_path = dir.join(format!("scaled-{stamp}.jpg"));
+    std::fs::write(&out_path, &jpg)?;
+    let orig_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image.jpg");
+    Ok(StagedMedia {
+        path: out_path,
+        mime: "image/jpeg".to_owned(),
+        label: orig_name.to_owned(),
+        size_bytes: u64::try_from(jpg.len()).unwrap_or(0),
+        is_temp: true,
+    })
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('\'').trim_matches('"');
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn extract_pasted_image_paths(raw: &str) -> Vec<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    for line in trimmed.lines() {
+        let token = line.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let path = if token.starts_with("file://") {
+            url::Url::parse(token)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+        } else if (token.starts_with('\'') && token.ends_with('\''))
+            || (token.starts_with('"') && token.ends_with('"'))
+        {
+            Some(expand_tilde_path(&token[1..token.len() - 1]))
+        } else {
+            // Unescape macOS shell-escaped spaces (e.g. Finder drag-and-drop into Ghostty)
+            let unescaped = token.replace("\\ ", " ");
+            Some(expand_tilde_path(&unescaped))
+        };
+
+        let Some(p) = path else {
+            return Vec::new();
+        };
+        if p.is_file() && guess_supported_image_mime(&p).is_some() {
+            candidates.push(p);
+        } else {
+            return Vec::new();
+        }
+    }
+    candidates
 }

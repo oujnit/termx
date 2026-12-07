@@ -280,6 +280,15 @@ impl FeedKind {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedMedia {
+    pub path: PathBuf,
+    pub mime: String,
+    pub label: String,
+    pub size_bytes: u64,
+    pub is_temp: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum BridgeCommand {
     Ping,
@@ -309,6 +318,7 @@ pub enum BridgeCommand {
         text: String,
         reply_to_id: Option<String>,
         quote_url: Option<String>,
+        attachments: Vec<StagedMedia>,
     },
     FetchMedia {
         url: String,

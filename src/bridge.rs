@@ -886,24 +886,63 @@ async fn worker_loop(
                             });
                         }
                     }
-                    BridgeCommand::PostTweet { text, reply_to_id, quote_url } => {
+                    BridgeCommand::PostTweet {
+                        text,
+                        reply_to_id,
+                        quote_url,
+                        attachments,
+                    } => {
                         let Some(c) = conn.as_mut() else {
                             let _ = events.send(WorkerEvent::PostFailed {
-                                error: "未连接 Chrome 桥接，草稿已保留，连接后可重试发送".to_owned(),
+                                error: "未连接 Chrome 桥接，草稿与图片已保留，连接后可重试发送".to_owned(),
                             }).await;
                             continue;
                         };
+                        let mut encoded_attachments = Vec::with_capacity(attachments.len());
+                        let mut temp_paths = Vec::new();
+                        let mut read_err = None;
+                        for att in &attachments {
+                            match tokio::fs::read(&att.path).await {
+                                Ok(bytes) if !bytes.is_empty() => {
+                                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                    encoded_attachments.push(json!({
+                                        "mime": att.mime,
+                                        "base64": b64,
+                                    }));
+                                    if att.is_temp {
+                                        temp_paths.push(att.path.clone());
+                                    }
+                                }
+                                Ok(_) => {
+                                    read_err = Some(format!("待发图片文件为空: {}", att.label));
+                                    break;
+                                }
+                                Err(err) => {
+                                    read_err = Some(format!("读取待发图片失败 ({}): {err}", att.label));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(err_msg) = read_err {
+                            let _ = events.send(WorkerEvent::PostFailed { error: err_msg }).await;
+                            continue;
+                        }
+
                         if let Ok(rx) = c.call(json!({
                             "op": "post_tweet",
                             "text": text,
                             "reply_to_id": reply_to_id,
                             "quote_url": quote_url,
+                            "attachments": encoded_attachments,
                         })).await {
                             let ev = events.clone();
                             let st = store.clone();
                             tokio::spawn(async move {
-                                match tokio::time::timeout(RPC_TIMEOUT, rx).await {
+                                match tokio::time::timeout(Duration::from_secs(75), rx).await {
                                     Ok(Ok(Ok(val))) => {
+                                        for tp in temp_paths {
+                                            let _ = tokio::fs::remove_file(tp).await;
+                                        }
                                         let created = val.get("tweet")
                                             .and_then(|v| serde_json::from_value::<Tweet>(v.clone()).ok());
                                         if let (Some(s), Some(tw)) = (&st, &created) {
@@ -915,7 +954,7 @@ async fn worker_loop(
                                         let _ = ev.send(WorkerEvent::PostFailed { error: err.to_string() }).await;
                                     }
                                     _ => {
-                                        let _ = ev.send(WorkerEvent::PostFailed { error: "发送推文超时".to_owned() }).await;
+                                        let _ = ev.send(WorkerEvent::PostFailed { error: "上传图片或发送推文超时".to_owned() }).await;
                                     }
                                 }
                             });

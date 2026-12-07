@@ -104,14 +104,15 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
 }
 
 fn compute_compose_height(app: &AppState, width: u16) -> u16 {
-    if app.focus != Focus::Compose && app.compose_input.is_empty() {
+    if app.focus != Focus::Compose && app.compose_input.is_empty() && app.compose_media.is_empty() {
         return 3;
     }
     let inner_w = usize::from(width.saturating_sub(4)).max(10);
     let wrapped = wrap_cells(app.compose_input.value(), inner_w);
     let content_lines = u16::try_from(wrapped.len().clamp(1, 5)).unwrap_or(1);
     let context_extra = u16::from(!matches!(app.compose_target, ComposeTarget::NewPost));
-    content_lines + 2 + context_extra
+    let media_extra = u16::from(!app.compose_media.is_empty());
+    content_lines + 2 + context_extra + media_extra
 }
 
 fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
@@ -794,13 +795,18 @@ fn prepare_card(
 fn render_compose_box(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let focused = app.focus == Focus::Compose && matches!(app.overlay, Overlay::None);
     let char_count = app.compose_input.grapheme_count();
+    let media_tag = if app.compose_media.is_empty() {
+        String::new()
+    } else {
+        format!(" · 📎 已附 {}/4 张图", app.compose_media.len())
+    };
     let title = match &app.compose_target {
-        ComposeTarget::NewPost => format!(" 发推 · {char_count}/280 "),
+        ComposeTarget::NewPost => format!(" 发推 · {char_count}/280{media_tag} "),
         ComposeTarget::Reply { author_handle, .. } => {
-            format!(" 回复 @{author_handle} · {char_count}/280 ")
+            format!(" 回复 @{author_handle} · {char_count}/280{media_tag} ")
         }
         ComposeTarget::Quote { author_handle, .. } => {
-            format!(" 引用 @{author_handle} · {char_count}/280 ")
+            format!(" 引用 @{author_handle} · {char_count}/280{media_tag} ")
         }
     };
 
@@ -837,6 +843,26 @@ fn render_compose_box(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
         }
     }
 
+    if !app.compose_media.is_empty() && text_area.height > 1 {
+        let names = app
+            .compose_media
+            .iter()
+            .enumerate()
+            .map(|(i, m)| format!("#{} {} ({}KB)", i + 1, m.label, (m.size_bytes / 1024).max(1)))
+            .collect::<Vec<_>>()
+            .join("  ");
+        let summary = truncate_cells(
+            &format!("🖼 {names} · Ctrl-O 预览 · Ctrl-D 移除"),
+            usize::from(text_area.width.saturating_sub(1)),
+        );
+        frame.render_widget(
+            Paragraph::new(summary).style(Style::default().fg(Color::LightBlue)),
+            Rect::new(text_area.x, text_area.y, text_area.width, 1),
+        );
+        text_area.y += 1;
+        text_area.height -= 1;
+    }
+
     if app.posting {
         frame.render_widget(
             Paragraph::new(format!("{} 正在发布到 X…", app.spinner_char()))
@@ -847,17 +873,26 @@ fn render_compose_box(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     }
 
     if app.compose_input.is_empty() && !focused {
+        let hint = if app.compose_media.is_empty() {
+            "Enter 右侧展开评论 · l 点赞 · r 回复 · Ctrl-V 贴图 · b 书签 · c 发推 · ? 帮助"
+        } else {
+            "草稿含待发图片 · 按 i 进入编辑框并按 Enter 直接发出"
+        };
         frame.render_widget(
-            Paragraph::new("Enter 右侧展开评论 · l 点赞 · x 译文开关 · b 书签 · r 回复 · c 发推 · ? 帮助")
-                .style(Style::default().fg(MUTED)),
+            Paragraph::new(hint).style(Style::default().fg(MUTED)),
             text_area,
         );
         return;
     }
 
     if app.compose_input.is_empty() && focused {
+        let ghost = if app.compose_media.is_empty() {
+            format!("{} · Ctrl-V 粘贴截图", app.config.ghost_text)
+        } else {
+            "可直接按 Enter 纯图片发送，或输入配文后发送 · Ctrl-O 预览 · Ctrl-D 移除".to_owned()
+        };
         frame.render_widget(
-            Paragraph::new(app.config.ghost_text.as_str()).style(Style::default().fg(MUTED)),
+            Paragraph::new(ghost).style(Style::default().fg(MUTED)),
             text_area,
         );
         frame.set_cursor_position((text_area.x, text_area.y));
@@ -1220,17 +1255,18 @@ fn render_overlay(frame: &mut Frame<'_>, full: Rect, app: &mut AppState) {
             frame.render_widget(List::new(items), list_area);
         }
         Overlay::ImagePreview {
-            urls,
+            sources,
             index,
-            author_handle,
-            tweet_id: _,
+            title_prefix,
+            staged_mode,
         } => {
-            let urls = urls.clone();
-            let idx = (*index).min(urls.len().saturating_sub(1));
-            let author = author_handle.clone();
+            let sources = sources.clone();
+            let idx = (*index).min(sources.len().saturating_sub(1));
+            let prefix = title_prefix.clone();
+            let is_staged = *staged_mode;
             frame.render_widget(Clear, full);
             let rows = Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).split(full);
-            let title = format!(" @{author} · 图片 {}/{} ", idx + 1, urls.len());
+            let title = format!(" {prefix} · 图片 {}/{} ", idx + 1, sources.len());
             let block = Block::new()
                 .title(title)
                 .borders(Borders::ALL)
@@ -1238,14 +1274,16 @@ fn render_overlay(frame: &mut Frame<'_>, full: Rect, app: &mut AppState) {
             let inner = block.inner(rows[0]);
             frame.render_widget(block, rows[0]);
 
-            if let Some(url) = urls.get(idx) {
+            if let Some(src) = sources.get(idx) {
                 app.media_slots.push(MediaSlot {
-                    source: MediaSource::Url(url.clone()),
+                    source: src.clone(),
                     viewport: inner,
                     offset: 0,
                     size: Size::new(inner.width, inner.height),
                 });
-                if !app.media_paths.contains_key(url) {
+                if let MediaSource::Url(url) = src
+                    && !app.media_paths.contains_key(url)
+                {
                     frame.render_widget(
                         Paragraph::new("正在加载原图…").style(Style::default().fg(MUTED)),
                         inner,
@@ -1253,9 +1291,13 @@ fn render_overlay(frame: &mut Frame<'_>, full: Rect, app: &mut AppState) {
                 }
             }
 
+            let footer_hint = if is_staged {
+                " [ / ] 切换待发图片 · d 移除当前图片 · O 在 Finder 定位 · Esc 返回编辑框"
+            } else {
+                " [ / ] 切换多图 · O 在 Finder 定位原图 · Esc 关闭"
+            };
             frame.render_widget(
-                Paragraph::new(" [ / ] 切换多图 · O 在 Finder 定位原图 · Esc 关闭")
-                    .style(Style::default().fg(MUTED)),
+                Paragraph::new(footer_hint).style(Style::default().fg(MUTED)),
                 rows[1],
             );
         }
