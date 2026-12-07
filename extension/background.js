@@ -186,25 +186,35 @@ async function ensureDirectClient(forceReload = false) {
 
 async function findOrCreateXTab(createIfMissing) {
   const tabs = await chrome.tabs.query({ url: "https://x.com/*" });
-  const readyTab = tabs.find((t) => t.id && t.status === "complete") || tabs[0];
-  if (readyTab?.id) {
-    if (readyTab.status !== "complete") {
-      await waitForTabComplete(readyTab.id, 12000);
+  const activeCandidate =
+    tabs.find((t) => t.id && !t.discarded && t.status === "complete") ||
+    tabs.find((t) => t.id && !t.discarded);
+  if (activeCandidate?.id) {
+    if (activeCandidate.status !== "complete") {
+      await waitForTabComplete(activeCandidate.id, 12000);
     }
-    return readyTab.id;
+    return activeCandidate.id;
   }
   if (!createIfMissing) return null;
+
+  // Only create a background tab if at least one normal browser window is open,
+  // so we never pop up an unexpected window when Chrome is minimized/windowless on macOS.
+  const windows = await chrome.windows.getAll({ windowTypes: ["normal"] }).catch(() => []);
+  if (!windows || windows.length === 0) {
+    return null;
+  }
 
   const created = await chrome.tabs.create({
     url: "https://x.com/home",
     active: false,
+    windowId: windows[0].id,
   });
   if (created.id) {
     try {
       await chrome.tabs.update(created.id, { muted: true, autoDiscardable: false });
     } catch (_) {}
     await waitForTabComplete(created.id, 15000);
-    await new Promise((r) => setTimeout(r, 800));
+    await new Promise((r) => setTimeout(r, 600));
     return created.id;
   }
   return null;
@@ -230,20 +240,56 @@ function waitForTabComplete(tabId, timeoutMs) {
   });
 }
 
-function sendToTab(tabId, action, payload) {
+function sendToTabOnce(tabId, action, payload) {
   return new Promise((resolve) => {
     chrome.tabs.sendMessage(
       tabId,
       { target: "termx-page", action, payload },
       (response) => {
         if (chrome.runtime.lastError) {
-          resolve({ ok: false, error: chrome.runtime.lastError.message });
+          resolve({ ok: false, error: chrome.runtime.lastError.message || "Tab sendMessage error" });
           return;
         }
         resolve(response || { ok: false, error: "Empty response from page bridge" });
       }
     );
   });
+}
+
+async function reinjectBridgeScripts(tabId) {
+  if (!chrome.scripting) return false;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["page_bridge.js"],
+      world: "MAIN",
+    });
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["content.js"],
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function sendToTab(tabId, action, payload) {
+  const first = await sendToTabOnce(tabId, action, payload);
+  if (
+    !first.ok &&
+    typeof first.error === "string" &&
+    (first.error.includes("Receiving end does not exist") ||
+      first.error.includes("Could not establish connection") ||
+      first.error.includes("message port closed"))
+  ) {
+    const injected = await reinjectBridgeScripts(tabId);
+    if (injected) {
+      return sendToTabOnce(tabId, action, payload);
+    }
+  }
+  return first;
 }
 
 async function directFetchGraphql(opName, method, variables, forceReload = false) {
@@ -325,11 +371,11 @@ async function runGraphql(opName, method, variables, { requirePageTab = false } 
     throw new Error("Chrome 中尚未登录 x.com，请先在 Chrome 打开 https://x.com 登录账号");
   }
 
-  // Prefer an existing x.com tab (or create a background tab when required for mutations)
+  // Prefer an existing x.com tab (or create a background tab when required for heavy mutations)
   const tabId = await findOrCreateXTab(requirePageTab);
   if (tabId) {
     let fallbackOp = directClient?.ops?.get(opName) || FALLBACK_OPS[opName] || null;
-    if (!fallbackOp && (opName === "HomeTimeline" || opName === "HomeLatestTimeline" || opName === "Bookmarks")) {
+    if (!fallbackOp) {
       try {
         const client = await ensureDirectClient(false);
         fallbackOp = client.ops.get(opName) || null;
@@ -348,7 +394,8 @@ async function runGraphql(opName, method, variables, { requirePageTab = false } 
       };
     }
     if (requirePageTab) {
-      // Retry once after ensuring direct bundle fallbackOp in case lazy chunk wasn't loaded
+      // Retry once with refreshed bundle metadata, and if tab messaging still fails,
+      // fall back to direct Service Worker GraphQL fetch so likes/bookmarks still succeed!
       try {
         const client = await ensureDirectClient(true);
         const retryRes = await sendToTab(tabId, "graphql", {
@@ -363,15 +410,12 @@ async function runGraphql(opName, method, variables, { requirePageTab = false } 
             viewer: retryRes.data.viewer || client.viewer,
           };
         }
-        throw new Error(retryRes.error || `Mutation ${opName} failed`);
-      } catch (err) {
-        throw new Error(pageRes.error || err?.message || `Mutation ${opName} failed`);
-      }
+      } catch (_) {}
+      return directFetchGraphql(opName, method, variables, false);
     }
   }
 
-  // Read-only tabless fast path via Service Worker direct fetch; if blocked by anti-bot,
-  // transparently spawn one silent background x.com tab and retry in MAIN world.
+  // Tabless path via Service Worker direct fetch (works even when all Chrome windows are closed!).
   try {
     return await directFetchGraphql(opName, method, variables, false);
   } catch (err) {
