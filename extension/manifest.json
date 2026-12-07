@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "TermX Browser Bridge",
+  "version": "0.1.0",
+  "description": "Local Chrome bridge powering the TermX (tx) terminal client for X.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6HVRVg48yWL9hHEDajNpLjHS1WRtWAbSRlMusn7t2jn65bCUi/Xr9xwfGxtt6aM7Pm6NozHz7PWarYrGeDnw/i47Hf2un8PFtmlxjXnfNMWjWrC4gx9+QtAEMkB5SmLat5cBGA1ODta22nBidx+t7wW9jfXZJ07HZkXCvUDMAW/+T4LceiaeQCQ7azRNUiAvwBtAfeIEDu0SgEH9CTL+0dPNaaM2k4BP5Z/h9iMpraPALtHvkc0m/4i7IJ030sDAyd4ECtUr2SCUrq/f8Mm/4cGdEiHbZr6mlNWl4qAyCWVBZ0TDqPjTDVefKUM+WTezV7KXZqR3xnU484jsoQBbzwIDAQAB",
+  "permissions": [
+    "alarms",
+    "cookies",
+    "nativeMessaging",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://x.com/*",
+    "https://*.twimg.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://x.com/*"],
+      "js": ["page_bridge.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://x.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "action": {
+    "default_title": "TermX Browser Bridge",
+    "default_popup": "popup.html"
+  }
+}

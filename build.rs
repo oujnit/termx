@@ -8,13 +8,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         .add_instructions(&Gitcl::builder().branch(true).sha(true).dirty(true).build())?
         .emit()?;
 
-    // An intentionally absent file refreshes metadata on every build, including
-    // changes to untracked files that Git's HEAD/index watchers cannot detect.
     let refresh = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing OUT_DIR")?)
         .join("refresh-git-metadata");
     println!("cargo:rerun-if-changed={}", refresh.display());
+    println!("cargo:rerun-if-changed=extension/manifest.json");
+    println!("cargo:rerun-if-changed=extension/background.js");
+    println!("cargo:rerun-if-changed=extension/content.js");
+    println!("cargo:rerun-if-changed=extension/page_bridge.js");
+    println!("cargo:rerun-if-changed=extension/popup.html");
 
-    // Match the first-parent commit height used by release versioning in CI.
     let number = Command::new("git")
         .args(["rev-list", "--first-parent", "--count", "HEAD"])
         .output()
@@ -27,7 +29,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         |height| format!("0.1.{height}"),
     );
     let number = number.map_or_else(|| "unknown".to_owned(), |number| number.to_string());
-    println!("cargo:rustc-env=TERMGRAM_BUILD_NUMBER={number}");
-    println!("cargo:rustc-env=TERMGRAM_SOURCE_VERSION={source_version}");
+    println!("cargo:rustc-env=TERMX_BUILD_NUMBER={number}");
+    println!("cargo:rustc-env=TERMX_SOURCE_VERSION={source_version}");
     Ok(())
 }

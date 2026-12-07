@@ -1,0 +1,842 @@
+// TermX MV3 Background Service Worker
+// Connects to `tx` Native Messaging host ("dev.termx.bridge") and executes X GraphQL
+// reads (direct SW fetch or page tab) and writes (MAIN-world page tab with native txId).
+
+const HOST_NAME = "dev.termx.bridge";
+const ALARM_NAME = "termx-native-keepalive";
+const X_WEB_BEARER =
+  "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+
+const GQL_OP_REGEX =
+  /queryId:"([A-Za-z0-9_-]+)",operationName:"([^"]+)",operationType:"(query|mutation)",metadata:\{featureSwitches:\[([^\]]*)\],fieldToggles:\[([^\]]*)\]\}/g;
+
+const FALLBACK_OPS = {
+  FavoriteTweet: { queryId: "lI07N6Otwv1PhnEgXILM7A", operationName: "FavoriteTweet", operationType: "mutation", featureNames: [], fieldNames: [] },
+  UnfavoriteTweet: { queryId: "ZYKSe-w7KEslx3JhSIk5LA", operationName: "UnfavoriteTweet", operationType: "mutation", featureNames: [], fieldNames: [] },
+  CreateBookmark: { queryId: "aoDbu3RHznuiSkQ9aNM67Q", operationName: "CreateBookmark", operationType: "mutation", featureNames: [], fieldNames: [] },
+  DeleteBookmark: { queryId: "Wlmlj2-xzyS1GN3a6cj-mQ", operationName: "DeleteBookmark", operationType: "mutation", featureNames: [], fieldNames: [] },
+  CreateRetweet: { queryId: "mbRO74GrOvSfRcJnlMapnQ", operationName: "CreateRetweet", operationType: "mutation", featureNames: [], fieldNames: [] },
+  DeleteRetweet: { queryId: "ZyZigVsNiFO6v1dEks1eWg", operationName: "DeleteRetweet", operationType: "mutation", featureNames: [], fieldNames: [] },
+};
+
+let nativePort = null;
+let reconnectTimer = null;
+let directClient = null;
+let directClientPromise = null;
+const userCache = new Map();
+
+function connectNativeHost() {
+  if (nativePort) return;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  try {
+    const port = chrome.runtime.connectNative(HOST_NAME);
+    nativePort = port;
+    port.onMessage.addListener((msg) => {
+      handleRpcMessage(msg, port);
+    });
+    port.onDisconnect.addListener(() => {
+      void chrome.runtime.lastError;
+      if (nativePort === port) {
+        nativePort = null;
+      }
+      reconnectTimer = setTimeout(connectNativeHost, 1500);
+    });
+  } catch (_) {
+    nativePort = null;
+    reconnectTimer = setTimeout(connectNativeHost, 3000);
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
+  connectNativeHost();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
+  connectNativeHost();
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === ALARM_NAME) {
+    connectNativeHost();
+  }
+});
+
+connectNativeHost();
+
+async function getCt0Cookie() {
+  const cookie = await chrome.cookies.get({ url: "https://x.com/", name: "ct0" });
+  return cookie?.value || null;
+}
+
+function parseOperationsFromBundle(source, targetMap) {
+  const unquote = (raw) => [...raw.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  for (const match of source.matchAll(GQL_OP_REGEX)) {
+    const [, queryId, operationName, operationType, rawFeatures, rawFields] = match;
+    targetMap.set(operationName, {
+      queryId,
+      operationName,
+      operationType,
+      featureNames: unquote(rawFeatures),
+      fieldNames: unquote(rawFields),
+    });
+  }
+}
+
+function discoverChunkUrls(html, keyword) {
+  const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const nameRegex = new RegExp(`(\\d+):"([^"]*${escaped}[^"]*)"`, "g");
+  const urls = [];
+  for (const [, chunkId, chunkName] of html.matchAll(nameRegex)) {
+    if (chunkName.startsWith("loader.")) continue;
+    const hashMatches = [...html.matchAll(new RegExp(`\\b${chunkId}:"([a-f0-9]{7,})"`, "g"))];
+    const hash = hashMatches.at(-1)?.[1];
+    if (hash) {
+      urls.push(`https://abs.twimg.com/responsive-web/client-web/${chunkName}.${hash}a.js`);
+    }
+  }
+  return urls;
+}
+
+function extractInitialState(html) {
+  const marker = "window.__INITIAL_STATE__=";
+  const start = html.indexOf(marker);
+  if (start < 0) return null;
+  const jsonStart = start + marker.length;
+  const endMarkers = [";window.__META_DATA__", ";</script>", "</script>"];
+  let end = -1;
+  for (const m of endMarkers) {
+    const idx = html.indexOf(m, jsonStart);
+    if (idx > jsonStart && (end < 0 || idx < end)) {
+      end = idx;
+    }
+  }
+  if (end < 0) return null;
+  try {
+    return JSON.parse(html.slice(jsonStart, end));
+  } catch {
+    return null;
+  }
+}
+
+async function ensureDirectClient(forceReload = false) {
+  if (directClient && !forceReload) return directClient;
+  if (directClientPromise && !forceReload) return directClientPromise;
+
+  directClientPromise = (async () => {
+    const resp = await fetch("https://x.com/home", { credentials: "include" });
+    if (!resp.ok) {
+      throw new Error(`Failed to bootstrap x.com/home (HTTP ${resp.status})`);
+    }
+    const html = await resp.text();
+    const state = extractInitialState(html);
+    const switches = {
+      ...(state?.featureSwitch?.defaultConfig || {}),
+      ...(state?.featureSwitch?.user?.config || {}),
+    };
+    const uid = state?.session?.user_id;
+    const rawViewer = uid ? state?.entities?.users?.entities?.[uid] : null;
+    const viewer = uid
+      ? {
+          id: String(uid),
+          handle: rawViewer?.screen_name || "",
+          name: rawViewer?.name || "",
+        }
+      : null;
+
+    const ops = new Map(Object.entries(FALLBACK_OPS));
+    const bundleUrls = new Set();
+    const mainUrl = html.match(
+      /https:\/\/abs\.twimg\.com\/responsive-web\/client-web\/main\.[^"']+\.js/
+    )?.[0];
+    if (mainUrl) bundleUrls.add(mainUrl);
+    for (const u of discoverChunkUrls(html, "bundle.HomeTimeline")) bundleUrls.add(u);
+    for (const u of discoverChunkUrls(html, "bundle.Bookmarks")) bundleUrls.add(u);
+    for (const u of discoverChunkUrls(html, "bundle.Notifications")) bundleUrls.add(u);
+
+    await Promise.all(
+      [...bundleUrls].map(async (url) => {
+        try {
+          const r = await fetch(url);
+          if (r.ok) {
+            const js = await r.text();
+            parseOperationsFromBundle(js, ops);
+          }
+        } catch (_) {}
+      })
+    );
+
+    const built = { ops, switches, viewer, loadedAt: Date.now() };
+    directClient = built;
+    directClientPromise = null;
+    return built;
+  })();
+
+  try {
+    return await directClientPromise;
+  } catch (err) {
+    directClientPromise = null;
+    throw err;
+  }
+}
+
+async function findOrCreateXTab(createIfMissing) {
+  const tabs = await chrome.tabs.query({ url: "https://x.com/*" });
+  const readyTab = tabs.find((t) => t.id && t.status === "complete") || tabs[0];
+  if (readyTab?.id) {
+    if (readyTab.status !== "complete") {
+      await waitForTabComplete(readyTab.id, 12000);
+    }
+    return readyTab.id;
+  }
+  if (!createIfMissing) return null;
+
+  const created = await chrome.tabs.create({
+    url: "https://x.com/home",
+    active: false,
+  });
+  if (created.id) {
+    try {
+      await chrome.tabs.update(created.id, { muted: true, autoDiscardable: false });
+    } catch (_) {}
+    await waitForTabComplete(created.id, 15000);
+    await new Promise((r) => setTimeout(r, 800));
+    return created.id;
+  }
+  return null;
+}
+
+function waitForTabComplete(tabId, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(listener);
+      clearTimeout(timer);
+      resolve();
+    };
+    const listener = (id, info) => {
+      if (id === tabId && info.status === "complete") {
+        done();
+      }
+    };
+    const timer = setTimeout(done, timeoutMs);
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+}
+
+function sendToTab(tabId, action, payload) {
+  return new Promise((resolve) => {
+    chrome.tabs.sendMessage(
+      tabId,
+      { target: "termx-page", action, payload },
+      (response) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, error: chrome.runtime.lastError.message });
+          return;
+        }
+        resolve(response || { ok: false, error: "Empty response from page bridge" });
+      }
+    );
+  });
+}
+
+async function directFetchGraphql(opName, method, variables, forceReload = false) {
+  const ct0 = await getCt0Cookie();
+  if (!ct0) {
+    throw new Error("Chrome 中尚未登录 x.com，请先在 Chrome 打开 https://x.com 登录账号");
+  }
+  const client = await ensureDirectClient(forceReload);
+  const op = client.ops.get(opName);
+  if (!op) {
+    throw new Error(`Operation metadata unavailable for ${opName}`);
+  }
+
+  const features = {};
+  for (const name of op.featureNames || []) {
+    features[name] = Boolean(client.switches[name]?.value);
+  }
+  const fieldToggles = {};
+  for (const name of op.fieldNames || []) {
+    fieldToggles[name] = name === "withArticleRichContentState";
+  }
+
+  const httpMethod = method.toUpperCase();
+  let url = `https://x.com/i/api/graphql/${op.queryId}/${opName}`;
+  let body = undefined;
+  if (httpMethod === "GET") {
+    const params = new URLSearchParams();
+    params.set("variables", JSON.stringify(variables));
+    if (Object.keys(features).length > 0) params.set("features", JSON.stringify(features));
+    if (Object.keys(fieldToggles).length > 0) params.set("fieldToggles", JSON.stringify(fieldToggles));
+    url += `?${params.toString()}`;
+  } else {
+    const payload = { variables, queryId: op.queryId };
+    if (Object.keys(features).length > 0) payload.features = features;
+    if (Object.keys(fieldToggles).length > 0) payload.fieldToggles = fieldToggles;
+    body = JSON.stringify(payload);
+  }
+
+  const resp = await fetch(url, {
+    method: httpMethod,
+    credentials: "include",
+    headers: {
+      authorization: X_WEB_BEARER,
+      "content-type": "application/json",
+      "x-csrf-token": ct0,
+      "x-twitter-active-user": "yes",
+      "x-twitter-auth-type": "OAuth2Session",
+      "x-twitter-client-language": "en",
+    },
+    body,
+  });
+
+  const text = await resp.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch (_) {}
+
+  if (!resp.ok) {
+    if (!forceReload && (resp.status === 400 || resp.status === 404)) {
+      return directFetchGraphql(opName, method, variables, true);
+    }
+    const detail = json?.errors?.[0]?.message || text.slice(0, 200) || `HTTP ${resp.status}`;
+    const err = new Error(`X GraphQL ${opName} failed (${resp.status}): ${detail}`);
+    err.status = resp.status;
+    throw err;
+  }
+
+  return { json, viewer: client.viewer };
+}
+
+async function runGraphql(opName, method, variables, { requirePageTab = false } = {}) {
+  const ct0 = await getCt0Cookie();
+  if (!ct0) {
+    throw new Error("Chrome 中尚未登录 x.com，请先在 Chrome 打开 https://x.com 登录账号");
+  }
+
+  // Prefer an existing x.com tab (or create a background tab when required for mutations)
+  const tabId = await findOrCreateXTab(requirePageTab);
+  if (tabId) {
+    let fallbackOp = directClient?.ops?.get(opName) || FALLBACK_OPS[opName] || null;
+    if (!fallbackOp && (opName === "HomeTimeline" || opName === "HomeLatestTimeline" || opName === "Bookmarks")) {
+      try {
+        const client = await ensureDirectClient(false);
+        fallbackOp = client.ops.get(opName) || null;
+      } catch (_) {}
+    }
+    const pageRes = await sendToTab(tabId, "graphql", {
+      opName,
+      method,
+      variables,
+      fallbackOp,
+    });
+    if (pageRes.ok && pageRes.data?.json) {
+      return {
+        json: pageRes.data.json,
+        viewer: pageRes.data.viewer || directClient?.viewer || null,
+      };
+    }
+    if (requirePageTab) {
+      // Retry once after ensuring direct bundle fallbackOp in case lazy chunk wasn't loaded
+      try {
+        const client = await ensureDirectClient(true);
+        const retryRes = await sendToTab(tabId, "graphql", {
+          opName,
+          method,
+          variables,
+          fallbackOp: client.ops.get(opName) || FALLBACK_OPS[opName] || null,
+        });
+        if (retryRes.ok && retryRes.data?.json) {
+          return {
+            json: retryRes.data.json,
+            viewer: retryRes.data.viewer || client.viewer,
+          };
+        }
+        throw new Error(retryRes.error || `Mutation ${opName} failed`);
+      } catch (err) {
+        throw new Error(pageRes.error || err?.message || `Mutation ${opName} failed`);
+      }
+    }
+  }
+
+  // Read-only tabless fast path via Service Worker direct fetch; if blocked by anti-bot,
+  // transparently spawn one silent background x.com tab and retry in MAIN world.
+  try {
+    return await directFetchGraphql(opName, method, variables, false);
+  } catch (err) {
+    const bgTabId = await findOrCreateXTab(true);
+    if (!bgTabId) throw err;
+    const client = await ensureDirectClient(false).catch(() => null);
+    const pageRes = await sendToTab(bgTabId, "graphql", {
+      opName,
+      method,
+      variables,
+      fallbackOp: client?.ops?.get(opName) || FALLBACK_OPS[opName] || null,
+    });
+    if (pageRes.ok && pageRes.data?.json) {
+      return {
+        json: pageRes.data.json,
+        viewer: pageRes.data.viewer || client?.viewer || null,
+      };
+    }
+    throw err;
+  }
+}
+
+// --- JSON Normalization ---
+
+function decodeHtmlEntities(str) {
+  if (!str || typeof str !== "string") return "";
+  return str
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+function unwrapResult(node) {
+  let cur = node;
+  for (let i = 0; i < 6 && cur && typeof cur === "object"; i++) {
+    if (cur.result && typeof cur.result === "object") {
+      cur = cur.result;
+    } else if (cur.tweet && typeof cur.tweet === "object") {
+      cur = cur.tweet;
+    } else {
+      break;
+    }
+  }
+  return cur;
+}
+
+function extractUser(userNode) {
+  const u = unwrapResult(userNode);
+  if (!u || typeof u !== "object") return null;
+  const legacy = u.legacy || {};
+  const core = u.core || {};
+  const handle = core.screen_name || legacy.screen_name || "";
+  const name = core.name || legacy.name || handle || "Unknown";
+  const id = String(u.rest_id || u.id_str || legacy.id_str || "");
+  if (!id && !handle) return null;
+  return {
+    id,
+    handle,
+    name: decodeHtmlEntities(name),
+    verified: Boolean(u.is_blue_verified || legacy.verified),
+    bio: decodeHtmlEntities(legacy.description || ""),
+    followers_count: Number(legacy.followers_count || 0),
+    following_count: Number(legacy.friends_count || 0),
+  };
+}
+
+function parseTweetObject(rawNode, depth = 0) {
+  const tweet = unwrapResult(rawNode);
+  if (!tweet || typeof tweet !== "object") return null;
+  const typename = tweet.__typename;
+  if (typename === "TweetTombstone" || typename === "TweetUnavailable") {
+    return null;
+  }
+  const legacy = tweet.legacy;
+  const restId = String(tweet.rest_id || legacy?.id_str || "");
+  if (!restId || !legacy) return null;
+
+  // Handle pure Retweet wrapper: unwrap inner original tweet and attach reposted_by
+  if (depth < 2 && legacy.retweeted_status_result) {
+    const reposter = extractUser(tweet.core?.user_results || tweet.author_results);
+    const inner = parseTweetObject(legacy.retweeted_status_result, depth + 1);
+    if (inner) {
+      inner.reposted_by = reposter ? `${reposter.name} (@${reposter.handle})` : "Retweeted";
+      return inner;
+    }
+  }
+
+  const author = extractUser(tweet.core?.user_results || tweet.author_results || legacy.user_results) || {
+    id: String(legacy.user_id_str || ""),
+    handle: "unknown",
+    name: "Unknown",
+    verified: false,
+  };
+
+  let rawText =
+    tweet.note_tweet?.note_tweet_results?.result?.text ||
+    legacy.full_text ||
+    legacy.text ||
+    "";
+
+  // Replace t.co shortened links with expanded URLs where available and strip trailing media t.co links
+  const urls = [];
+  const urlEntities =
+    tweet.note_tweet?.note_tweet_results?.result?.entity_set?.urls ||
+    legacy.entities?.urls ||
+    [];
+  for (const u of urlEntities) {
+    if (u?.url && u?.expanded_url) {
+      rawText = rawText.split(u.url).join(u.expanded_url);
+      urls.push(u.expanded_url);
+    }
+  }
+
+  const mediaList = [];
+  const rawMedia = legacy.extended_entities?.media || legacy.entities?.media || [];
+  for (const m of rawMedia) {
+    if (!m) continue;
+    if (m.url) {
+      rawText = rawText.split(m.url).join("").trimEnd();
+    }
+    const previewUrl = m.media_url_https || m.media_url || "";
+    if (!previewUrl) continue;
+    let kind = "photo";
+    let videoUrl = null;
+    if (m.type === "video" || m.type === "animated_gif") {
+      kind = m.type === "animated_gif" ? "gif" : "video";
+      const variants = (m.video_info?.variants || [])
+        .filter((v) => v?.content_type === "video/mp4" && v?.url)
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+      videoUrl = variants[0]?.url || null;
+    }
+    mediaList.push({
+      kind,
+      url: previewUrl,
+      video_url: videoUrl,
+      width: Number(m.original_info?.width || m.sizes?.large?.w || 0),
+      height: Number(m.original_info?.height || m.sizes?.large?.h || 0),
+    });
+  }
+
+  let quoted = null;
+  if (depth < 1 && (tweet.quoted_status_result || legacy.quoted_status_result)) {
+    quoted = parseTweetObject(tweet.quoted_status_result || legacy.quoted_status_result, depth + 1);
+  }
+
+  const viewCountRaw = tweet.views?.count;
+  const viewCount = viewCountRaw ? Number(viewCountRaw) || 0 : 0;
+
+  return {
+    id: restId,
+    conversation_id: String(legacy.conversation_id_str || restId),
+    author_id: author.id,
+    author_name: author.name,
+    author_handle: author.handle,
+    author_verified: author.verified,
+    created_at: legacy.created_at || "",
+    text: decodeHtmlEntities(rawText).trim(),
+    reply_count: Number(legacy.reply_count || 0),
+    retweet_count: Number(legacy.retweet_count || 0) + Number(legacy.quote_count || 0),
+    like_count: Number(legacy.favorite_count || 0),
+    view_count: viewCount,
+    favorited: Boolean(legacy.favorited),
+    bookmarked: Boolean(legacy.bookmarked),
+    retweeted: Boolean(legacy.retweeted),
+    in_reply_to_id: legacy.in_reply_to_status_id_str ? String(legacy.in_reply_to_status_id_str) : null,
+    in_reply_to_handle: legacy.in_reply_to_screen_name || null,
+    reposted_by: null,
+    quoted,
+    media: mediaList,
+    urls,
+  };
+}
+
+function normalizeTimeline(rootJson) {
+  const tweets = [];
+  const seenIds = new Set();
+  let topCursor = null;
+  let bottomCursor = null;
+
+  function visit(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+
+    // Skip promoted / ad entries cleanly
+    if (typeof node.entryId === "string" && node.entryId.startsWith("promoted-")) {
+      return;
+    }
+    if (node.promotedMetadata || node.itemContent?.promotedMetadata) {
+      return;
+    }
+
+    // Capture pagination cursors
+    if (typeof node.value === "string") {
+      const cType = node.cursorType || "";
+      const eId = typeof node.entryId === "string" ? node.entryId : "";
+      if (cType === "Top" || eId.startsWith("cursor-top-")) {
+        topCursor = topCursor || node.value;
+      } else if (
+        cType === "Bottom" ||
+        cType === "ShowMoreThreads" ||
+        eId.startsWith("cursor-bottom-")
+      ) {
+        bottomCursor = node.value;
+      }
+    }
+
+    // Check if this is an itemContent / tweet_results wrapper
+    if (node.tweet_results) {
+      const parsed = parseTweetObject(node.tweet_results, 0);
+      if (parsed && !seenIds.has(parsed.id)) {
+        seenIds.add(parsed.id);
+        tweets.push(parsed);
+      }
+      return;
+    }
+
+    for (const val of Object.values(node)) {
+      if (val && typeof val === "object") {
+        visit(val);
+      }
+    }
+  }
+
+  visit(rootJson);
+  return {
+    tweets,
+    top_cursor: topCursor,
+    bottom_cursor: bottomCursor,
+  };
+}
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+// --- RPC Dispatcher ---
+
+async function dispatchOp(msg) {
+  const op = msg.op;
+
+  if (op === "ping" || op === "me") {
+    const ct0 = await getCt0Cookie();
+    if (!ct0) {
+      return { signed_in: false, viewer: null };
+    }
+    try {
+      const client = await ensureDirectClient(false);
+      return { signed_in: true, viewer: client.viewer };
+    } catch {
+      return { signed_in: true, viewer: directClient?.viewer || null };
+    }
+  }
+
+  if (op === "feed") {
+    const kind = msg.kind || "for_you";
+    const cursor = msg.cursor || undefined;
+    if (kind === "for_you" || kind === "following") {
+      const gqlOp = kind === "for_you" ? "HomeTimeline" : "HomeLatestTimeline";
+      const vars = {
+        count: 25,
+        includePromotedContent: false,
+        latestControlAvailable: true,
+        requestContext: cursor ? undefined : "launch",
+        withCommunity: true,
+      };
+      if (cursor) vars.cursor = cursor;
+      const { json, viewer } = await runGraphql(gqlOp, "GET", vars);
+      return { ...normalizeTimeline(json), viewer };
+    }
+    if (kind === "bookmarks") {
+      const vars = { count: 25, includePromotedContent: false };
+      if (cursor) vars.cursor = cursor;
+      const { json, viewer } = await runGraphql("Bookmarks", "GET", vars);
+      return { ...normalizeTimeline(json), viewer };
+    }
+    if (kind === "mentions") {
+      const client = await ensureDirectClient(false);
+      const handle = client.viewer?.handle;
+      if (!handle) {
+        throw new Error("无法识别当前登录用户名以查询提及列表");
+      }
+      const vars = {
+        rawQuery: `@${handle}`,
+        count: 25,
+        querySource: "typed_query",
+        product: "Latest",
+      };
+      if (cursor) vars.cursor = cursor;
+      const { json, viewer } = await runGraphql("SearchTimeline", "GET", vars);
+      return { ...normalizeTimeline(json), viewer };
+    }
+    throw new Error(`Unsupported feed kind: ${kind}`);
+  }
+
+  if (op === "thread") {
+    const vars = {
+      focalTweetId: String(msg.tweet_id),
+      with_rux_injections: false,
+      rankingMode: "Relevance",
+      includePromotedContent: false,
+      withCommunity: true,
+      withQuickPromoteEligibilityTweetFields: true,
+      withBirdwatchNotes: true,
+      withVoice: true,
+      withV2Timeline: true,
+    };
+    if (msg.cursor) vars.cursor = msg.cursor;
+    const { json, viewer } = await runGraphql("TweetDetail", "GET", vars);
+    return { ...normalizeTimeline(json), viewer };
+  }
+
+  if (op === "search") {
+    const vars = {
+      rawQuery: String(msg.query || ""),
+      count: 25,
+      querySource: "typed_query",
+      product: msg.product || "Latest",
+    };
+    if (msg.cursor) vars.cursor = msg.cursor;
+    const { json, viewer } = await runGraphql("SearchTimeline", "GET", vars);
+    return { ...normalizeTimeline(json), viewer };
+  }
+
+  if (op === "user_tweets") {
+    const cleanHandle = String(msg.handle || "").replace(/^@/, "").trim();
+    if (!cleanHandle) throw new Error("Missing @handle");
+    let profile = userCache.get(cleanHandle.toLowerCase());
+    if (!profile) {
+      const { json: uJson } = await runGraphql("UserByScreenName", "GET", {
+        screen_name: cleanHandle,
+        withSafetyModeUserFields: true,
+      });
+      profile = extractUser(uJson?.data?.user);
+      if (!profile || !profile.id) {
+        throw new Error(`未找到用户 @${cleanHandle}`);
+      }
+      userCache.set(cleanHandle.toLowerCase(), profile);
+    }
+    const vars = {
+      userId: profile.id,
+      count: 25,
+      includePromotedContent: false,
+      withQuickPromoteEligibilityTweetFields: true,
+      withVoice: true,
+      withV2Timeline: true,
+    };
+    if (msg.cursor) vars.cursor = msg.cursor;
+    const { json, viewer } = await runGraphql("UserTweets", "GET", vars);
+    return { ...normalizeTimeline(json), profile, viewer };
+  }
+
+  if (op === "like" || op === "unlike") {
+    const gqlOp = op === "like" ? "FavoriteTweet" : "UnfavoriteTweet";
+    const { json } = await runGraphql(
+      gqlOp,
+      "POST",
+      { tweet_id: String(msg.tweet_id) },
+      { requirePageTab: true }
+    );
+    const errCode = json?.errors?.[0]?.code;
+    if (json?.errors?.length && errCode !== 139 && errCode !== 144) {
+      throw new Error(json.errors[0].message || `${gqlOp} failed`);
+    }
+    return { tweet_id: String(msg.tweet_id), favorited: op === "like" };
+  }
+
+  if (op === "bookmark" || op === "unbookmark") {
+    const gqlOp = op === "bookmark" ? "CreateBookmark" : "DeleteBookmark";
+    const { json } = await runGraphql(
+      gqlOp,
+      "POST",
+      { tweet_id: String(msg.tweet_id) },
+      { requirePageTab: true }
+    );
+    if (json?.errors?.length) {
+      throw new Error(json.errors[0].message || `${gqlOp} failed`);
+    }
+    return { tweet_id: String(msg.tweet_id), bookmarked: op === "bookmark" };
+  }
+
+  if (op === "retweet" || op === "unretweet") {
+    const gqlOp = op === "retweet" ? "CreateRetweet" : "DeleteRetweet";
+    const vars =
+      op === "retweet"
+        ? { tweet_id: String(msg.tweet_id), dark_request: false }
+        : { source_tweet_id: String(msg.tweet_id), dark_request: false };
+    const { json } = await runGraphql(gqlOp, "POST", vars, { requirePageTab: true });
+    if (json?.errors?.length) {
+      throw new Error(json.errors[0].message || `${gqlOp} failed`);
+    }
+    return { tweet_id: String(msg.tweet_id), retweeted: op === "retweet" };
+  }
+
+  if (op === "post_tweet") {
+    const text = String(msg.text || "").trim();
+    if (!text) throw new Error("推文内容不能为空");
+    const vars = {
+      tweet_text: text,
+      dark_request: false,
+      media: {
+        media_entities: [],
+        possibly_sensitive: false,
+      },
+      semantic_annotation_ids: [],
+    };
+    if (msg.reply_to_id) {
+      vars.reply = {
+        in_reply_to_tweet_id: String(msg.reply_to_id),
+        exclude_reply_user_ids: [],
+      };
+    }
+    if (msg.quote_url) {
+      vars.attachment_url = String(msg.quote_url);
+    }
+    const { json } = await runGraphql("CreateTweet", "POST", vars, {
+      requirePageTab: true,
+    });
+    if (json?.errors?.length && !json?.data?.create_tweet?.tweet_results) {
+      throw new Error(json.errors[0].message || "发布推文失败");
+    }
+    const created = parseTweetObject(json?.data?.create_tweet?.tweet_results, 0);
+    return { tweet: created };
+  }
+
+  if (op === "fetch_media") {
+    let url = String(msg.url || "");
+    if (!url) throw new Error("Missing media URL");
+    if (url.includes("pbs.twimg.com/media/") && !url.includes("name=")) {
+      url += (url.includes("?") ? "&" : "?") + "name=medium";
+    }
+    const resp = await fetch(url);
+    if (!resp.ok) {
+      throw new Error(`Media download failed (HTTP ${resp.status})`);
+    }
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength > 16 * 1024 * 1024) {
+      throw new Error("Media exceeds 16 MiB bridge transfer limit");
+    }
+    return {
+      mime: resp.headers.get("content-type") || "image/jpeg",
+      base64: arrayBufferToBase64(buf),
+    };
+  }
+
+  throw new Error(`Unknown bridge op: ${op}`);
+}
+
+async function handleRpcMessage(msg, port) {
+  if (!msg || typeof msg.id === "undefined") return;
+  const id = msg.id;
+  try {
+    const result = await dispatchOp(msg);
+    port.postMessage({ id, ok: true, result });
+  } catch (err) {
+    port.postMessage({
+      id,
+      ok: false,
+      error: err?.message || String(err),
+    });
+  }
+}

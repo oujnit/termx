@@ -1,6 +1,5 @@
 //! Yazi owns terminal input, capability detection, and platform restoration.
 //! Ratatui uses the same TTY writer exclusively for output; it never reads input.
-pub mod clipboard;
 
 use std::io::{self, Write};
 use std::sync::{
@@ -116,7 +115,8 @@ impl TerminalGuard {
             probe_deadline: Instant::now() + PROBE_TIMEOUT,
             // Upstream tmux_setup changes pane and server options. Make that
             // policy explicit rather than hiding it inside capability detection.
-            allow_passthrough: std::env::var_os("TERMGRAM_TMUX_PASSTHROUGH")
+            allow_passthrough: std::env::var_os("TERMX_TMUX_PASSTHROUGH")
+                .or_else(|| std::env::var_os("TERMGRAM_TMUX_PASSTHROUGH"))
                 .is_some_and(|value| value == "1"),
             clipboard_supported: false,
             _modes: modes,

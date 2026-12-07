@@ -1,114 +1,43 @@
-# Termgram
+# TermX
 
-A keyboard-first Telegram client for the terminal, built with Rust, Grammers and
-Ratatui. Read direct messages and groups, navigate with Vim-style keys, and keep
-your configuration in Lua.
+基于 Rust、Yazi 终端引擎、Ratatui 与 `libSQL` 构建的轻量级键盘优先终端 X 客户端，安装后的命令为 `tx`。
 
-Termgram opens cached conversations immediately and synchronizes in the
-background. It supports Telegram folders, local regex search, per-chat colors,
-inline media previews, and file-manager reveal. This is an unofficial client;
-broadcast channels and secret chats are outside its current scope.
+`TermX` 继承自 `iebb/termgram` 的终端与缓存底座，通过本地 Chrome 浏览器扩展桥接当前已登录的 `x.com` 会话——无需购买昂贵的官方 API，不导出敏感 Cookie，直接复用真实浏览器环境与原生请求签名完成推荐流与关注流无限刷推、评论串浏览、实时搜索、点赞、加书签、转推、发推及回复，并在 Ghostty、Kitty、iTerm2 等终端中直接渲染真像素高清内联配图。
 
-**[English guide](docs/wiki/en/Home.md) · [简体中文指南](docs/wiki/zh-CN/Home.md)**
+## 核心特性
 
-Documentation follows the source revision you are reading. Features on an open
-PR branch may not yet be in the latest release.
+- **本地优先与启动秒开**：所有刷过的时间线与收藏书签自动落盘本地 `libSQL` 数据库，离线也可秒开阅读并用 `/` 正则极速检索历史书签。
+- **零广告与轻量常驻**：自动过滤推广广告推文，结合 Yazi 单输入读取器与有界媒体缓存，全天常驻仅占数十 MB 内存。
+- **真像素内联看图**：自动探测 Kitty、iTerm2、Sixel 图形协议渲染高清配图，支持 `o` 全屏多图翻页预览与 `O` 在 Finder 中定位原图。
+- **完整读写交互**：支持 `L` 点赞、`b` 加书签、`t` 转推、`c` 发新推、`r` 回复评论、`Q` 引用转发，以及 `:search` 全网搜索与 `:user` 查看主页。
+- **Lua 声明式配置**：支持通过 `config.lua` 自定义侧栏、消息配色、常驻订阅流，并用 `:reload` 热重载。
 
-## Get started
+## 快速开始
 
-Homebrew (macOS / Linux):
+### 1. 编译安装
 
 ```sh
-brew tap iebb/termgram https://github.com/iebb/termgram.git
-brew install iebb/termgram/termgram
+cargo +1.98.0 install --path . --bin tx
 ```
 
-This installs the prebuilt stable release for your platform as the `tg` command
-with SHA-256 verification. For the latest published prerelease instead:
+### 2. 注册并加载 Chrome 桥接插件
 
 ```sh
-brew install iebb/termgram/termgram-pre
+tx extension install
 ```
 
-On macOS, the prerelease is also available as the cask
-`brew install iebb/termgram/termgram@pre`, which installs the same `tg`
-executable and conflicts with the formulae.
+随后在 Chrome 地址栏打开 `chrome://extensions`，开启右上角开发者模式，点击加载已解压的扩展程序并选择终端输出的 `extension` 目录。确保已在 Chrome 登录 `https://x.com`，之后在任意终端运行 `tx` 即可实时刷推与互动。
 
-The [Homebrew formula](Formula/termgram.rb) lives in this repository. No
-separate tap repository or Rust compiler is needed. Update with `brew update`
-followed by `brew upgrade iebb/termgram/termgram`; uninstall with
-`brew uninstall termgram`. If you previously installed `tg` manually, check
-`which tg`: a copy in `~/bin` or `~/.local/bin` may take precedence in `PATH`.
-`termgram` and `termgram-pre` conflict because both install the `tg` executable.
-`termgram-pre` is regenerated automatically after each prerelease; upgrade it
-with `brew upgrade termgram-pre` instead of `tg update`.
+## 常用快捷键
 
-Scoop (64-bit / ARM64 Windows):
-
-```powershell
-scoop bucket add termgram https://github.com/iebb/termgram.git
-scoop install termgram
-```
-
-The [Scoop manifest](bucket/termgram.json) lives in this repository and installs
-the prebuilt stable release for your Windows architecture as the `tg` command
-with SHA-256 verification. No separate bucket repository or Rust compiler is
-needed. Update with `scoop update` followed by `scoop update termgram`;
-uninstall with `scoop uninstall termgram`.
-
-Standalone installer (Linux / macOS):
-
-```sh
-curl --proto '=https' --tlsv1.2 -sSfL \
-  https://github.com/iebb/termgram/releases/latest/download/install.sh | bash
-```
-
-It verifies the release checksums and installs the `tg` executable into
-`~/.local/bin` by default.
-
-Windows PowerShell:
-
-```powershell
-$installer = Invoke-RestMethod 'https://github.com/iebb/termgram/releases/latest/download/install.ps1'
-& ([scriptblock]::Create([string]$installer))
-```
-
-It verifies the release checksums and installs the `tg` executable
-(`tg.exe`) under `%LOCALAPPDATA%\Programs\Termgram\bin` by default.
-
-From source on any supported platform, with Rust 1.98.0 and native build tools:
-
-```sh
-cargo +1.98.0 install --locked --git https://github.com/iebb/termgram --bin tg termgram
-```
-
-Run `tg`, sign in with your phone or press Tab for QR login. Open a chat with
-Enter, press `i` to compose, and `?` for help. Repeat the Cargo command to update
-a source install; use `tg update` for standalone release binaries. Use
-`brew upgrade iebb/termgram/termgram` (or `termgram-pre` for prereleases) for
-Homebrew installations and
-`scoop update termgram` for Scoop installations so the package manager can
-track the installed version.
-
-Releases support Linux x86_64/ARM64, macOS Intel/Apple silicon, and Windows
-x64/ARM64. See [installation and source builds](docs/wiki/en/Getting-Started.md)
-for prerequisites, installer options, and Telegram API credentials.
-
-## Development
-
-Rust 1.98 is pinned in `rust-toolchain.toml`. Create Telegram application
-credentials at [my.telegram.org/apps](https://my.telegram.org/apps), copy
-`.env.example` to `.env`, and fill in your API ID and hash.
-
-```sh
-cargo run --release
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-targets --all-features
-```
-
-See [development and architecture](docs/wiki/en/Development.md),
-[engineering principles](AGENTS.md), and [upstream provenance](vendor/README.md).
-The [Wiki source](docs/wiki/README.md) is reviewed alongside code changes and
-provides English and Simplified Chinese pages. Local working plans live in the
-Git-ignored `dev-notes/` directory.
+| 区域 | 按键 | 说明 |
+| :--- | :--- | :--- |
+| 全局 | `Tab` / `F4` | 切换左右面板焦点 / 展开或收起左侧栏 |
+| 全局 | `:` / `?` / `q` | 冒号命令栏 / 快捷键帮助 / 退出 |
+| 左侧流 | `j` / `k`、`[` / `]` | 选择或快速切换信息流分组 |
+| 推文流 | `j` / `k`、`G` / `gg` | 上下选择推文，滑到底部自动加载下一页 |
+| 推文流 | `Enter` / `Esc` | 打开完整评论串 / 返回上一层 |
+| 推文流 | `L` / `b` / `t` | 点赞 / 加入本地与云端书签 / 转推 |
+| 推文流 | `c` / `r` / `Q` | 发新推 / 回复当前推文 / 引用转发 |
+| 推文流 | `u` / `/` | 查看作者主页 / 本地缓存与书签正则搜索 |
+| 推文流 | `o` / `O` / `l` | 全屏多图预览 / Finder 定位原图 / 浏览器打开原帖 |

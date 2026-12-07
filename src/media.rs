@@ -21,11 +21,8 @@ use ratatui_image::{
 use yazi_adapter::drivers::{Driver, Drivers};
 use yazi_emulator::{CLOSE, Dimension, EMULATOR, ESCAPE, Emulator, START};
 
-use crate::app::AppState;
-use crate::model::ChatId;
-
 #[path = "../vendor/yazi-image/icc.rs"]
-#[allow(clippy::all, clippy::pedantic)]
+#[allow(clippy::all)]
 #[rustfmt::skip]
 mod icc;
 
@@ -33,9 +30,9 @@ const IMAGE_ALLOC: u64 = 128 * 1024 * 1024;
 const IMAGE_BOUND: u32 = 8192;
 static KITTY_USED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MediaSource {
-    Message { chat_id: ChatId, message_id: i32 },
+    Url(String),
     File(PathBuf),
 }
 
@@ -50,13 +47,13 @@ pub struct MediaSlot {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ImageKey {
     path: PathBuf,
-    request_id: u64,
     width: u16,
     height: u16,
     generation: u64,
 }
 
 type Encoded = Vec<(ImageKey, Result<SlicedProtocol>)>;
+
 pub struct MediaFailure {
     pub source: MediaSource,
     pub error: String,
@@ -76,28 +73,34 @@ impl PreviewRenderer {
         Self::default()
     }
 
-    /// Layout and encoding are separate: decoding never blocks terminal input.
-    /// Only visible images occupy the encoded cache. No second stdin reader.
-    pub fn render(&mut self, frame: &mut Frame<'_>, app: &AppState, force: bool) {
-        let targets = app
-            .media_slots
+    #[must_use]
+    pub fn active_protocol_name() -> &'static str {
+        match Drivers::matches(&EMULATOR) {
+            Driver::Kgp => "Kitty graphics",
+            Driver::Iip => "iTerm2 inline",
+            Driver::Sixel => "Sixel",
+            _ => "Unicode half-blocks",
+        }
+    }
+
+    pub fn render(
+        &mut self,
+        frame: &mut Frame<'_>,
+        slots: &[MediaSlot],
+        media_paths: &BTreeMap<String, PathBuf>,
+        force: bool,
+    ) {
+        let targets = slots
             .iter()
             .filter_map(|slot| {
-                let (path, request_id) = match &slot.source {
-                    MediaSource::Message {
-                        chat_id,
-                        message_id,
-                    } => {
-                        let preview = app.media_previews.get(&(*chat_id, *message_id))?;
-                        (preview.path.clone()?, preview.request_id)
-                    }
-                    MediaSource::File(path) => (path.clone(), 0),
+                let path = match &slot.source {
+                    MediaSource::Url(url) => media_paths.get(url)?.clone(),
+                    MediaSource::File(path) => path.clone(),
                 };
                 Some((
                     slot.clone(),
                     ImageKey {
                         path,
-                        request_id,
                         width: slot.size.width,
                         height: slot.size.height,
                         generation: self.generation,
@@ -105,10 +108,8 @@ impl PreviewRenderer {
                 ))
             })
             .collect::<Vec<_>>();
+
         let changed = self.targets != targets;
-        // Releasing Kitty images uses the same deletion sequence as Yazi, so
-        // Kitty must re-encode retained images too. Other protocols (Halfblocks,
-        // Sixel, iTerm2) can retain still-visible entries in place.
         if self
             .ready
             .keys()
@@ -170,8 +171,6 @@ impl PreviewRenderer {
         }
     }
 
-    /// # Errors
-    /// Returns an error if the encoding worker panics.
     pub async fn finished(&mut self) -> Result<Vec<MediaFailure>> {
         let encoded = match self.pending.as_mut() {
             Some(task) => task.await,
@@ -234,7 +233,6 @@ pub fn cleanup() {
 #[allow(deprecated, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn picker() -> Picker {
     let (width, height) = Dimension::cell_size().unwrap_or((10.0, 20.0));
-    // from_query_stdio would compete with Yazi's single input reader.
     let mut picker = Picker::from_fontsize(FontSize::new(
         width.clamp(1.0, 1024.0) as u16,
         height.clamp(1.0, 1024.0) as u16,
@@ -243,7 +241,6 @@ fn picker() -> Picker {
         Driver::Kgp => ProtocolType::Kitty,
         Driver::Iip => ProtocolType::Iterm2,
         Driver::Sixel => ProtocolType::Sixel,
-        // Old Kitty implementations lack unicode placeholders needed for scrolling.
         _ => ProtocolType::Halfblocks,
     };
     picker.set_protocol_type(protocol);
