@@ -31,6 +31,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     app.visible_untranslated.clear();
     app.timeline_hitboxes.clear();
     app.thread_hitboxes.clear();
+    app.timeline_quote_hitboxes.clear();
+    app.thread_quote_hitboxes.clear();
     app.sidebar_rect = Rect::default();
     app.timeline_rect = Rect::default();
     app.thread_rect = Rect::default();
@@ -265,6 +267,7 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
     }
 
     let mut hitboxes = Vec::new();
+    let mut quote_hitboxes = Vec::new();
     let mut slots = Vec::new();
     let mut untranslated = Vec::new();
     render_tweet_list(
@@ -276,6 +279,7 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
         &mut scroll_top,
         app,
         &mut hitboxes,
+        &mut quote_hitboxes,
         &mut slots,
         &mut untranslated,
     );
@@ -283,6 +287,7 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
         view.scroll_top = scroll_top;
     }
     app.timeline_hitboxes = hitboxes;
+    app.timeline_quote_hitboxes = quote_hitboxes;
     if emit_media {
         app.media_slots.extend(slots);
         app.visible_untranslated.extend(untranslated);
@@ -344,6 +349,7 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
     }
 
     let mut hitboxes = Vec::new();
+    let mut quote_hitboxes = Vec::new();
     let mut slots = Vec::new();
     let mut untranslated = Vec::new();
     render_tweet_list(
@@ -355,6 +361,7 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
         &mut scroll_top,
         app,
         &mut hitboxes,
+        &mut quote_hitboxes,
         &mut slots,
         &mut untranslated,
     );
@@ -362,6 +369,7 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
         thread.scroll_top = scroll_top;
     }
     app.thread_hitboxes = hitboxes;
+    app.thread_quote_hitboxes = quote_hitboxes;
     if emit_media {
         app.media_slots.extend(slots);
         app.visible_untranslated.extend(untranslated);
@@ -378,6 +386,7 @@ fn render_tweet_list(
     scroll_top: &mut usize,
     app: &AppState,
     hitboxes: &mut Vec<(Rect, usize)>,
+    quote_hitboxes: &mut Vec<(Rect, usize)>,
     media_slots: &mut Vec<MediaSlot>,
     untranslated: &mut Vec<(String, String)>,
 ) {
@@ -425,6 +434,13 @@ fn render_tweet_list(
         let draw_h = card.total_height.min(avail_h);
         let card_rect = Rect::new(inner.x, cursor_y, inner.width, draw_h);
         hitboxes.push((card_rect, idx));
+        if let Some((q_start, q_len)) = card.quote_line_span {
+            let q_y = cursor_y.saturating_add(q_start);
+            if q_y < bottom_y {
+                let q_h = q_len.min(bottom_y.saturating_sub(q_y));
+                quote_hitboxes.push((Rect::new(inner.x, q_y, inner.width, q_h), idx));
+            }
+        }
 
         let tw_ref = &tweets[idx];
         if !app.hidden_translations.contains(&tw_ref.id) && tw_ref.needs_chinese_translation() {
@@ -555,6 +571,7 @@ fn render_profile_banner(frame: &mut Frame<'_>, area: Rect, prof: &UserProfile) 
 
 struct PreparedCard {
     top_lines: Vec<Line<'static>>,
+    quote_line_span: Option<(u16, u16)>,
     inline_media: Option<(String, u16, u16)>,
     bottom_lines: Vec<Line<'static>>,
     total_height: u16,
@@ -659,7 +676,9 @@ fn prepare_card(
         }
     }
 
+    let mut quote_line_span = None;
     if let Some(q) = &tw.quoted {
+        let q_start = u16::try_from(top_lines.len()).unwrap_or(0);
         let q_header = format!(
             "┌ {} @{}",
             sanitize_terminal_line(&q.author_name),
@@ -668,6 +687,7 @@ fn prepare_card(
         top_lines.push(Line::from(vec![
             Span::styled(marker.to_owned(), marker_style),
             Span::styled(q_header, Style::default().fg(ACCENT)),
+            Span::styled(" · e 或点击看原帖", Style::default().fg(MUTED)),
         ]));
         let q_text = crate::model::sanitize_terminal_text(&q.text);
         for q_row in wrap_cells(&q_text, text_width.saturating_sub(3))
@@ -699,6 +719,8 @@ fn prepare_card(
                 }
             }
         }
+        let q_end = u16::try_from(top_lines.len()).unwrap_or(q_start);
+        quote_line_span = Some((q_start, q_end.saturating_sub(q_start).max(1)));
     }
 
     let primary_media = tw
@@ -714,8 +736,8 @@ fn prepare_card(
     let mut inline_media = None;
     if let Some(m) = primary_media {
         let badge = match m.kind.as_str() {
-            "video" => format!("🎬 视频封面 · 共 {media_count} 项 · o 预览 · w 播放"),
-            "gif" => "🎞 GIF 动图 · o 预览 · w 播放".to_owned(),
+            "video" => format!("🎬 视频 · 共 {media_count} 项 · v IINA硬解播放 · o 封面"),
+            "gif" => "🎞 GIF 动图 · v IINA循环播放 · o 预览".to_owned(),
             _ if media_count > 1 => format!("🖼 共 {media_count} 张图片 · o 翻页预览 · O Finder"),
             _ => "🖼 图片 · o 放大 · O Finder".to_owned(),
         };
@@ -786,6 +808,7 @@ fn prepare_card(
 
     PreparedCard {
         top_lines,
+        quote_line_span,
         inline_media,
         bottom_lines,
         total_height: top_h + img_h + bot_h,

@@ -119,6 +119,8 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("bookmark", "收藏或取消收藏选中推文"),
     ("retweet", "转推或取消转推选中推文"),
     ("translate", "翻译选中推文，或输入 :translate auto 切换全局自动翻译"),
+    ("quoted", "在右侧分栏展开选中推文内部的被引用原帖"),
+    ("video", "调用本机 IINA 播放器直接播放推文高清视频"),
     ("open", "在系统浏览器打开当前选中推文"),
     ("refresh", "刷新当前信息流或评论串"),
     ("status", "查看 Chrome 桥接、登录账号与终端图形协议状态"),
@@ -172,6 +174,8 @@ pub struct AppState {
     pub compose_rect: Rect,
     pub timeline_hitboxes: Vec<(Rect, usize)>,
     pub thread_hitboxes: Vec<(Rect, usize)>,
+    pub timeline_quote_hitboxes: Vec<(Rect, usize)>,
+    pub thread_quote_hitboxes: Vec<(Rect, usize)>,
 
     count_prefix: u32,
     pending_g: Option<Instant>,
@@ -252,6 +256,8 @@ impl AppState {
             compose_rect: Rect::default(),
             timeline_hitboxes: Vec::new(),
             thread_hitboxes: Vec::new(),
+            timeline_quote_hitboxes: Vec::new(),
+            thread_quote_hitboxes: Vec::new(),
             count_prefix: 0,
             pending_g: None,
             next_search_id: 1,
@@ -960,6 +966,17 @@ impl AppState {
                 }
                 if in_rect(self.thread_rect) {
                     self.set_content_focus(Focus::Thread);
+                    if let Some((_, hit_idx)) = self
+                        .thread_quote_hitboxes
+                        .iter()
+                        .copied()
+                        .find(|(qrect, _)| in_rect(*qrect))
+                    {
+                        if let Some(thread) = self.thread_stack.last_mut() {
+                            thread.selected = hit_idx;
+                        }
+                        return self.open_quoted_tweet_of_selected();
+                    }
                     for (rect, idx) in &self.thread_hitboxes {
                         if col >= rect.x
                             && col < rect.x.saturating_add(rect.width)
@@ -975,6 +992,16 @@ impl AppState {
                     return Vec::new();
                 }
                 if in_rect(self.timeline_rect) {
+                    if let Some((_, hit_idx)) = self
+                        .timeline_quote_hitboxes
+                        .iter()
+                        .copied()
+                        .find(|(qrect, _)| in_rect(*qrect))
+                    {
+                        self.set_content_focus(Focus::Timeline);
+                        self.set_timeline_selected(hit_idx);
+                        return self.open_quoted_tweet_of_selected();
+                    }
                     let was_timeline = self.focus == Focus::Timeline;
                     let prev_sel = self.timeline_selected();
                     self.set_content_focus(Focus::Timeline);
@@ -1332,6 +1359,11 @@ impl AppState {
                         return self.open_or_switch_feed(FeedKind::User(handle));
                     }
                 }
+                Vec::new()
+            }
+            (_, Some('e')) => self.open_quoted_tweet_of_selected(),
+            (_, Some('v')) => {
+                self.play_selected_video();
                 Vec::new()
             }
             (_, Some('o')) => {
@@ -1735,6 +1767,13 @@ impl AppState {
             self.open_selected_in_browser();
             return Vec::new();
         }
+        if cmd == "quoted" || cmd == "expand" {
+            return self.open_quoted_tweet_of_selected();
+        }
+        if cmd == "video" || cmd == "play" {
+            self.play_selected_video();
+            return Vec::new();
+        }
         if cmd == "translate" {
             return self.toggle_or_trigger_selected_translation();
         }
@@ -1991,6 +2030,22 @@ impl AppState {
             .last()
             .is_some_and(|t| t.focal_id == tw.id)
         {
+            // Pressing Enter again on the focal tweet itself drills straight into its quoted tweet!
+            if let Some(quoted) = tw.quoted {
+                return self.push_subthread(*quoted);
+            }
+            return Vec::new();
+        }
+        self.push_subthread(tw)
+    }
+
+    fn push_subthread(&mut self, tw: Tweet) -> Vec<BridgeCommand> {
+        if self
+            .thread_stack
+            .last()
+            .is_some_and(|t| t.focal_id == tw.id)
+        {
+            self.set_content_focus(Focus::Thread);
             return Vec::new();
         }
         let focal_id = tw.id.clone();
@@ -2009,6 +2064,66 @@ impl AppState {
             cursor: None,
             append: false,
         }]
+    }
+
+    fn open_quoted_tweet_of_selected(&mut self) -> Vec<BridgeCommand> {
+        let Some(tw) = self.selected_tweet().cloned() else {
+            return Vec::new();
+        };
+        let Some(quoted) = tw.quoted.clone() else {
+            self.set_status("当前推文不包含引用推文");
+            return Vec::new();
+        };
+        // If opened from the center timeline and the outer tweet isn't in thread_stack yet,
+        // seed the outer tweet at depth #1 so pressing Left/Esc returns to the outer tweet!
+        if self.focus == Focus::Timeline && self.thread_stack.is_empty() {
+            self.thread_stack.push(ThreadView {
+                focal_id: tw.id.clone(),
+                tweets: vec![tw],
+                bottom_cursor: None,
+                loading: false,
+                loading_more: false,
+                selected: 0,
+                scroll_top: 0,
+            });
+        }
+        self.set_status(format!("正在展开 @{} 的被引用原帖…", quoted.author_handle));
+        self.push_subthread(*quoted)
+    }
+
+    fn play_selected_video(&mut self) {
+        let Some(tw) = self.selected_tweet() else {
+            return;
+        };
+        let found = tw
+            .media
+            .iter()
+            .find_map(|m| m.video_url.as_ref().map(|u| (u.as_str(), m.kind.as_str(), tw.author_handle.as_str())))
+            .or_else(|| {
+                tw.quoted.as_ref().and_then(|q| {
+                    q.media.iter().find_map(|m| {
+                        m.video_url
+                            .as_ref()
+                            .map(|u| (u.as_str(), m.kind.as_str(), q.author_handle.as_str()))
+                    })
+                })
+            });
+
+        let Some((video_url, kind, author)) = found else {
+            self.set_status("当前推文不包含可播放的视频或 GIF 动图");
+            return;
+        };
+
+        let is_gif = kind == "gif";
+        match launch_local_video_player(video_url, author, is_gif) {
+            Ok(player_name) => {
+                self.set_status(format!("已调用 {player_name} 硬件解码播放 @{author} 的视频"));
+            }
+            Err(err) => {
+                open_url_in_system(video_url);
+                self.set_status(format!("{err} · 已回退使用浏览器播放"));
+            }
+        }
     }
 
     fn toggle_selected_like(&mut self) -> Vec<BridgeCommand> {
@@ -2659,4 +2774,129 @@ fn extract_pasted_image_paths(raw: &str) -> Vec<PathBuf> {
         }
     }
     candidates
+}
+
+fn detect_local_http_proxy() -> Option<String> {
+    for var in [
+        "TERMX_PROXY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("scutil").arg("--proxy").output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut enabled = false;
+            let mut host = None;
+            let mut port = None;
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split(':').map(str::trim).collect();
+                if parts.len() == 2 {
+                    match parts[0] {
+                        "HTTPEnable" => enabled = parts[1] == "1",
+                        "HTTPProxy" => host = Some(parts[1].to_owned()),
+                        "HTTPPort" => port = Some(parts[1].to_owned()),
+                        _ => {}
+                    }
+                }
+            }
+            if enabled
+                && let (Some(h), Some(p)) = (host, port)
+                && !h.is_empty()
+                && !p.is_empty()
+            {
+                return Some(format!("http://{h}:{p}"));
+            }
+        }
+    }
+
+    None
+}
+
+fn launch_local_video_player(video_url: &str, author: &str, is_gif: bool) -> anyhow::Result<&'static str> {
+    let proxy = detect_local_http_proxy();
+    let title = format!("@{author} · TermX");
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut iina_candidates = vec![PathBuf::from("/Applications/IINA.app/Contents/MacOS/iina-cli")];
+        if let Some(home) = std::env::var_os("HOME") {
+            iina_candidates.push(PathBuf::from(home).join("Applications/IINA.app/Contents/MacOS/iina-cli"));
+        }
+        for bin in iina_candidates {
+            if bin.is_file() {
+                let mut cmd = Command::new(bin);
+                cmd.arg("--no-stdin")
+                    .arg("--separate-windows")
+                    .arg(format!("--mpv-force-media-title={title}"));
+                if is_gif {
+                    cmd.arg("--mpv-loop-file=inf");
+                }
+                if let Some(px) = &proxy {
+                    cmd.arg(format!("--mpv-http-proxy={px}"));
+                    cmd.env("http_proxy", px).env("https_proxy", px);
+                }
+                cmd.arg(video_url)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                if cmd.spawn().is_ok() {
+                    return Ok("IINA");
+                }
+            }
+        }
+    }
+
+    // Fallback 1: mpv in PATH
+    {
+        let mut cmd = Command::new("mpv");
+        cmd.arg(format!("--force-media-title={title}"));
+        if is_gif {
+            cmd.arg("--loop-file=inf");
+        }
+        if let Some(px) = &proxy {
+            cmd.arg(format!("--http-proxy={px}"));
+            cmd.env("http_proxy", px).env("https_proxy", px);
+        }
+        cmd.arg(video_url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if cmd.spawn().is_ok() {
+            return Ok("mpv");
+        }
+    }
+
+    // Fallback 2: ffplay in PATH
+    {
+        let mut cmd = Command::new("ffplay");
+        cmd.arg("-autoexit").arg("-window_title").arg(&title);
+        if is_gif {
+            cmd.arg("-loop").arg("0");
+        }
+        if let Some(px) = &proxy {
+            cmd.env("http_proxy", px).env("https_proxy", px);
+        }
+        cmd.arg(video_url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if cmd.spawn().is_ok() {
+            return Ok("ffplay");
+        }
+    }
+
+    anyhow::bail!("未找到可用的本地播放器")
 }
