@@ -797,6 +797,49 @@ async fn worker_loop(
                             });
                         }
                     }
+                    BridgeCommand::HydrateTweet { tweet_id } => {
+                        let Some(c) = conn.as_mut() else {
+                            let _ = events.send(WorkerEvent::Error("当前处于离线状态，无法拉取长推文全文".to_owned())).await;
+                            continue;
+                        };
+                        if let Ok(rx) = c.call(json!({
+                            "op": "thread",
+                            "tweet_id": tweet_id,
+                        })).await {
+                            let ev = events.clone();
+                            let st = store.clone();
+                            let md = media_dir.clone();
+                            tokio::spawn(async move {
+                                match tokio::time::timeout(RPC_TIMEOUT, rx).await {
+                                    Ok(Ok(Ok(val))) => {
+                                        let mut tweets: Vec<Tweet> = val.get("tweets")
+                                            .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                            .unwrap_or_default();
+                                        if let Some(s) = st {
+                                            let _ = s.upsert_tweets(&tweets).await;
+                                            s.hydrate_translations(&mut tweets).await;
+                                        }
+                                        let mut seen = HashSet::new();
+                                        let mut ready = Vec::new();
+                                        collect_cached_media(&md, &tweets, &mut seen, &mut ready);
+                                        for (url, path) in ready {
+                                            let _ = ev.send(WorkerEvent::MediaReady { url, path }).await;
+                                        }
+                                        let _ = ev.send(WorkerEvent::TweetHydrated {
+                                            focal_id: tweet_id,
+                                            tweets,
+                                        }).await;
+                                    }
+                                    Ok(Ok(Err(err))) => {
+                                        let _ = ev.send(WorkerEvent::Error(format!("展开长文失败: {err}"))).await;
+                                    }
+                                    _ => {
+                                        let _ = ev.send(WorkerEvent::Error("展开长文请求超时".to_owned())).await;
+                                    }
+                                }
+                            });
+                        }
+                    }
                     BridgeCommand::ToggleLike { tweet_id, like } => {
                         let Some(c) = conn.as_mut() else {
                             let _ = events.send(WorkerEvent::LikeFailed {

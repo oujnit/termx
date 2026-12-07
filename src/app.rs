@@ -63,10 +63,13 @@ pub struct FeedView {
     pub loading_more: bool,
     pub selected: usize,
     pub scroll_top: usize,
+    pub scroll_line_offset: u16,
+    pub last_viewport_height: u16,
+    pub selected_card_height: u16,
     pub profile: Option<UserProfile>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ThreadView {
     pub focal_id: String,
     pub tweets: Vec<Tweet>,
@@ -75,6 +78,9 @@ pub struct ThreadView {
     pub loading_more: bool,
     pub selected: usize,
     pub scroll_top: usize,
+    pub scroll_line_offset: u16,
+    pub last_viewport_height: u16,
+    pub selected_card_height: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +125,7 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("bookmark", "收藏或取消收藏选中推文"),
     ("retweet", "转推或取消转推选中推文"),
     ("translate", "翻译选中推文，或输入 :translate auto 切换全局自动翻译"),
+    ("expand", "在当前位置展开或收起长推文与引用推文的完整全文"),
     ("quoted", "在右侧分栏展开选中推文内部的被引用原帖"),
     ("video", "调用本机 IINA 播放器直接播放推文高清视频"),
     ("link", "复制当前选中帖子的 https://x.com/... 链接"),
@@ -169,6 +176,9 @@ pub struct AppState {
     pub visible_untranslated: Vec<(String, String)>,
     pub requested_translations: HashSet<String>,
     pub hidden_translations: HashSet<String>,
+    pub expanded_tweets: HashSet<String>,
+    pub hydrating_tweets: HashSet<String>,
+    pub hydrated_tweets: HashSet<String>,
 
     pub sidebar_rect: Rect,
     pub timeline_rect: Rect,
@@ -178,6 +188,8 @@ pub struct AppState {
     pub thread_hitboxes: Vec<(Rect, usize)>,
     pub timeline_quote_hitboxes: Vec<(Rect, usize)>,
     pub thread_quote_hitboxes: Vec<(Rect, usize)>,
+    pub timeline_expand_hitboxes: Vec<(Rect, usize)>,
+    pub thread_expand_hitboxes: Vec<(Rect, usize)>,
 
     count_prefix: u32,
     pending_g: Option<Instant>,
@@ -252,6 +264,9 @@ impl AppState {
             visible_untranslated: Vec::new(),
             requested_translations: HashSet::new(),
             hidden_translations: HashSet::new(),
+            expanded_tweets: HashSet::new(),
+            hydrating_tweets: HashSet::new(),
+            hydrated_tweets: HashSet::new(),
             sidebar_rect: Rect::default(),
             timeline_rect: Rect::default(),
             thread_rect: Rect::default(),
@@ -260,6 +275,8 @@ impl AppState {
             thread_hitboxes: Vec::new(),
             timeline_quote_hitboxes: Vec::new(),
             thread_quote_hitboxes: Vec::new(),
+            timeline_expand_hitboxes: Vec::new(),
+            thread_expand_hitboxes: Vec::new(),
             count_prefix: 0,
             pending_g: None,
             next_search_id: 1,
@@ -321,7 +338,7 @@ impl AppState {
 
     #[must_use]
     pub fn needs_animation(&self) -> bool {
-        if self.posting {
+        if self.posting || !self.hydrating_tweets.is_empty() {
             return true;
         }
         if self
@@ -509,8 +526,9 @@ impl AppState {
                     view.bottom_cursor = bottom_cursor;
                 }
                 if append {
-                    for tw in tweets {
+                    for mut tw in tweets {
                         if let Some(existing) = view.tweets.iter_mut().find(|x| x.id == tw.id) {
+                            tw.preserve_richer_text_from(existing);
                             *existing = tw;
                         } else {
                             view.tweets.push(tw);
@@ -518,7 +536,18 @@ impl AppState {
                     }
                 } else if !tweets.is_empty() || view.tweets.is_empty() {
                     let prev_selected_id = view.tweets.get(view.selected).map(|t| t.id.clone());
-                    view.tweets = tweets;
+                    let prev_map: HashMap<String, Tweet> = view
+                        .tweets
+                        .iter()
+                        .map(|t| (t.id.clone(), t.clone()))
+                        .collect();
+                    let mut merged = tweets;
+                    for tw in &mut merged {
+                        if let Some(old) = prev_map.get(&tw.id) {
+                            tw.preserve_richer_text_from(old);
+                        }
+                    }
+                    view.tweets = merged;
                     if let Some(prev_id) = prev_selected_id
                         && let Some(pos) = view.tweets.iter().position(|t| t.id == prev_id)
                     {
@@ -526,6 +555,7 @@ impl AppState {
                     } else {
                         view.selected = 0;
                         view.scroll_top = 0;
+                        view.scroll_line_offset = 0;
                     }
                 }
             }
@@ -535,6 +565,9 @@ impl AppState {
                 bottom_cursor,
                 append,
             } => {
+                self.hydrating_tweets.remove(&focal_id);
+                self.hydrated_tweets.insert(focal_id.clone());
+                self.absorb_full_tweets_everywhere(&tweets);
                 if let Some(thread) = self
                     .thread_stack
                     .iter_mut()
@@ -554,9 +587,16 @@ impl AppState {
                         thread.tweets = tweets;
                         if let Some(pos) = thread.tweets.iter().position(|t| t.id == focal_id) {
                             thread.selected = pos;
+                            thread.scroll_line_offset = 0;
                         }
                     }
                 }
+            }
+            WorkerEvent::TweetHydrated { focal_id, tweets } => {
+                self.hydrating_tweets.remove(&focal_id);
+                self.hydrated_tweets.insert(focal_id);
+                self.absorb_full_tweets_everywhere(&tweets);
+                self.set_status("已展开完整帖子全文 · 再按 z 可收起");
             }
             WorkerEvent::LikeConfirmed {
                 tweet_id: _,
@@ -721,6 +761,7 @@ impl AppState {
                     t.loading = false;
                     t.loading_more = false;
                 }
+                self.hydrating_tweets.clear();
                 self.set_status(err);
             }
         }
@@ -751,6 +792,51 @@ impl AppState {
                     f(tw);
                 }
             }
+        }
+    }
+
+    fn absorb_full_tweets_everywhere(&mut self, incoming: &[Tweet]) {
+        for full in incoming {
+            self.hydrated_tweets.insert(full.id.clone());
+            self.hydrating_tweets.remove(&full.id);
+            self.apply_single_full_tweet(full);
+            if let Some(full_q) = &full.quoted {
+                self.apply_single_full_tweet(full_q);
+            }
+        }
+    }
+
+    fn apply_single_full_tweet(&mut self, full: &Tweet) {
+        let mut grew_ids = Vec::new();
+        let mut upgrade_one = |target: &mut Tweet| {
+            if target.id == full.id && target.upgrade_from_fuller(full) {
+                grew_ids.push(target.id.clone());
+            }
+            if let Some(q) = target.quoted.as_mut()
+                && q.id == full.id
+                && q.upgrade_from_fuller(full)
+            {
+                grew_ids.push(q.id.clone());
+            }
+        };
+
+        for view in self.feed_views.values_mut() {
+            for tw in &mut view.tweets {
+                upgrade_one(tw);
+            }
+        }
+        for thread in &mut self.thread_stack {
+            for tw in &mut thread.tweets {
+                upgrade_one(tw);
+            }
+        }
+        if let Overlay::LocalSearch { results, .. } = &mut self.overlay {
+            for tw in results {
+                upgrade_one(tw);
+            }
+        }
+        for id in grew_ids {
+            self.requested_translations.remove(&id);
         }
     }
 
@@ -969,31 +1055,46 @@ impl AppState {
                 if in_rect(self.thread_rect) {
                     self.set_content_focus(Focus::Thread);
                     if let Some((_, hit_idx)) = self
+                        .thread_expand_hitboxes
+                        .iter()
+                        .copied()
+                        .find(|(erect, _)| in_rect(*erect))
+                    {
+                        self.set_selected_index(hit_idx);
+                        return self.toggle_expand_selected_tweet();
+                    }
+                    if let Some((_, hit_idx)) = self
                         .thread_quote_hitboxes
                         .iter()
                         .copied()
                         .find(|(qrect, _)| in_rect(*qrect))
                     {
-                        if let Some(thread) = self.thread_stack.last_mut() {
-                            thread.selected = hit_idx;
-                        }
+                        self.set_selected_index(hit_idx);
                         return self.open_quoted_tweet_of_selected();
                     }
-                    for (rect, idx) in &self.thread_hitboxes {
+                    for (rect, idx) in self.thread_hitboxes.clone() {
                         if col >= rect.x
                             && col < rect.x.saturating_add(rect.width)
                             && row >= rect.y
                             && row < rect.y.saturating_add(rect.height)
                         {
-                            if let Some(thread) = self.thread_stack.last_mut() {
-                                thread.selected = *idx;
-                            }
+                            self.set_selected_index(idx);
                             break;
                         }
                     }
                     return Vec::new();
                 }
                 if in_rect(self.timeline_rect) {
+                    if let Some((_, hit_idx)) = self
+                        .timeline_expand_hitboxes
+                        .iter()
+                        .copied()
+                        .find(|(erect, _)| in_rect(*erect))
+                    {
+                        self.set_content_focus(Focus::Timeline);
+                        self.set_timeline_selected(hit_idx);
+                        return self.toggle_expand_selected_tweet();
+                    }
                     if let Some((_, hit_idx)) = self
                         .timeline_quote_hitboxes
                         .iter()
@@ -1364,6 +1465,7 @@ impl AppState {
                 Vec::new()
             }
             (_, Some('e')) => self.open_quoted_tweet_of_selected(),
+            (_, Some('z')) => self.toggle_expand_selected_tweet(),
             (_, Some('v')) => {
                 self.play_selected_video();
                 Vec::new()
@@ -1748,6 +1850,9 @@ impl AppState {
             }
             return Vec::new();
         }
+        if cmd == "expand" {
+            return self.toggle_expand_selected_tweet();
+        }
         if let Some(rest) = cmd.strip_prefix("attach ") {
             let raw_path = rest.trim();
             if !raw_path.is_empty() {
@@ -1923,9 +2028,53 @@ impl AppState {
 
     fn move_active_selection(&mut self, delta: i32) -> Vec<BridgeCommand> {
         let len = self.active_tweets().len();
-        if len == 0 {
+        if len == 0 || delta == 0 {
             return Vec::new();
         }
+
+        let step_lines = u16::try_from(delta.unsigned_abs().saturating_mul(4))
+            .unwrap_or(4)
+            .clamp(3, 24);
+
+        if self.focused_is_thread() {
+            if let Some(thread) = self.thread_stack.last_mut()
+                && thread.last_viewport_height > 0
+                && thread.selected_card_height > thread.last_viewport_height
+            {
+                let max_off = thread
+                    .selected_card_height
+                    .saturating_sub(thread.last_viewport_height);
+                if delta > 0 && thread.scroll_line_offset < max_off {
+                    thread.scroll_line_offset =
+                        (thread.scroll_line_offset + step_lines).min(max_off);
+                    return Vec::new();
+                }
+                if delta < 0 && thread.scroll_line_offset > 0 {
+                    thread.scroll_line_offset =
+                        thread.scroll_line_offset.saturating_sub(step_lines);
+                    return Vec::new();
+                }
+            }
+        } else {
+            let kind = self.current_feed_kind().clone();
+            if let Some(view) = self.feed_views.get_mut(&kind)
+                && view.last_viewport_height > 0
+                && view.selected_card_height > view.last_viewport_height
+            {
+                let max_off = view
+                    .selected_card_height
+                    .saturating_sub(view.last_viewport_height);
+                if delta > 0 && view.scroll_line_offset < max_off {
+                    view.scroll_line_offset = (view.scroll_line_offset + step_lines).min(max_off);
+                    return Vec::new();
+                }
+                if delta < 0 && view.scroll_line_offset > 0 {
+                    view.scroll_line_offset = view.scroll_line_offset.saturating_sub(step_lines);
+                    return Vec::new();
+                }
+            }
+        }
+
         let cur = i32::try_from(self.selected_index()).unwrap_or(0);
         let max_idx = i32::try_from(len - 1).unwrap_or(0);
         let next = usize::try_from((cur + delta).clamp(0, max_idx)).unwrap_or(0);
@@ -1940,7 +2089,11 @@ impl AppState {
         if let Some(view) = self.feed_views.get_mut(&self.current_feed_kind().clone())
             && !view.tweets.is_empty()
         {
-            view.selected = idx.min(view.tweets.len() - 1);
+            let clamped = idx.min(view.tweets.len() - 1);
+            if view.selected != clamped {
+                view.selected = clamped;
+                view.scroll_line_offset = 0;
+            }
         }
     }
 
@@ -1949,7 +2102,11 @@ impl AppState {
             if let Some(thread) = self.thread_stack.last_mut()
                 && !thread.tweets.is_empty()
             {
-                thread.selected = idx.min(thread.tweets.len() - 1);
+                let clamped = idx.min(thread.tweets.len() - 1);
+                if thread.selected != clamped {
+                    thread.selected = clamped;
+                    thread.scroll_line_offset = 0;
+                }
             }
         } else {
             self.set_timeline_selected(idx);
@@ -2033,11 +2190,8 @@ impl AppState {
         self.thread_stack.push(ThreadView {
             focal_id: focal_id.clone(),
             tweets: vec![tw],
-            bottom_cursor: None,
             loading: true,
-            loading_more: false,
-            selected: 0,
-            scroll_top: 0,
+            ..ThreadView::default()
         });
         self.set_content_focus(Focus::Thread);
         vec![BridgeCommand::LoadThread {
@@ -2083,11 +2237,8 @@ impl AppState {
         self.thread_stack.push(ThreadView {
             focal_id: focal_id.clone(),
             tweets: vec![tw],
-            bottom_cursor: None,
             loading: true,
-            loading_more: false,
-            selected: 0,
-            scroll_top: 0,
+            ..ThreadView::default()
         });
         self.set_content_focus(Focus::Thread);
         vec![BridgeCommand::LoadThread {
@@ -2095,6 +2246,63 @@ impl AppState {
             cursor: None,
             append: false,
         }]
+    }
+
+    fn toggle_expand_selected_tweet(&mut self) -> Vec<BridgeCommand> {
+        let Some(tw) = self.selected_tweet().cloned() else {
+            return Vec::new();
+        };
+
+        let is_focal_in_thread = self.focused_is_thread()
+            && self
+                .thread_stack
+                .last()
+                .is_some_and(|t| t.focal_id == tw.id);
+
+        if is_focal_in_thread {
+            if self.bridge_connected && !self.hydrated_tweets.contains(&tw.id) {
+                self.hydrating_tweets.insert(tw.id.clone());
+                self.set_status("正在拉取完整原帖全文…");
+                return vec![BridgeCommand::HydrateTweet { tweet_id: tw.id }];
+            }
+            self.set_status("当前详情原帖与引用内容已完整展开 · 按 j/k 可滚动阅读");
+            return Vec::new();
+        }
+
+        if self.expanded_tweets.contains(&tw.id) {
+            self.expanded_tweets.remove(&tw.id);
+            if self.focused_is_thread() {
+                if let Some(t) = self.thread_stack.last_mut() {
+                    t.scroll_line_offset = 0;
+                }
+            } else if let Some(v) = self.feed_views.get_mut(&self.current_feed_kind().clone()) {
+                v.scroll_line_offset = 0;
+            }
+            self.set_status("已收起长文");
+            return Vec::new();
+        }
+
+        self.expanded_tweets.insert(tw.id.clone());
+        let may_need_remote_full = tw.is_truncated
+            || tw.quoted.as_ref().is_some_and(|q| q.is_truncated)
+            || (!self.hydrated_tweets.contains(&tw.id)
+                && (tw.text.chars().count() >= 130
+                    || tw
+                        .quoted
+                        .as_ref()
+                        .is_some_and(|q| q.text.chars().count() >= 130)));
+
+        if self.bridge_connected
+            && may_need_remote_full
+            && !self.hydrating_tweets.contains(&tw.id)
+        {
+            self.hydrating_tweets.insert(tw.id.clone());
+            self.set_status("已展开并正在同步完整全文…");
+            return vec![BridgeCommand::HydrateTweet { tweet_id: tw.id }];
+        }
+
+        self.set_status("已展开完整内容 · 再按 z 收起");
+        Vec::new()
     }
 
     fn open_quoted_tweet_of_selected(&mut self) -> Vec<BridgeCommand> {
@@ -2111,11 +2319,7 @@ impl AppState {
             self.thread_stack.push(ThreadView {
                 focal_id: tw.id.clone(),
                 tweets: vec![tw],
-                bottom_cursor: None,
-                loading: false,
-                loading_more: false,
-                selected: 0,
-                scroll_top: 0,
+                ..ThreadView::default()
             });
         }
         self.set_status(format!("正在展开 @{} 的被引用原帖…", quoted.author_handle));

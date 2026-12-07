@@ -2,19 +2,57 @@
 // Extracts live GraphQL operation definitions, feature switches, and X's native
 // x-client-transaction-id generator directly from loaded Webpack modules.
 (() => {
-  const CHANNEL_REQ = "termx.bridge.req.v1";
-  const CHANNEL_RES = "termx.bridge.res.v1";
+  const CHANNEL_REQ = "termx.bridge.req.v2";
+  const CHANNEL_RES = "termx.bridge.res.v2";
   const X_WEB_BEARER =
     "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+
+  const FORCE_TRUE_FEATURES = new Set([
+    "responsive_web_grok_show_grok_translated_post",
+    "longform_notetweets_consumption_enabled",
+    "longform_notetweets_rich_text_read_enabled",
+    "longform_notetweets_inline_media_enabled",
+    "articles_preview_enabled",
+    "responsive_web_twitter_article_tweet_consumption_enabled",
+    "rweb_tipjar_consumption_enabled",
+  ]);
+  const FORCE_TRUE_FIELD_TOGGLES = new Set([
+    "withArticleRichContentState",
+    "withArticlePlainText",
+  ]);
 
   const originalFetch = window.fetch.bind(window);
   let webpackRequire = null;
   let nativeGenTxId = null;
   const operationRegistry = new Map();
+  const cachedSwitches = {};
 
-  // Passive capture of GraphQL queryIds from normal X web requests as extra backup.
+  function harvestInitialStateSwitches() {
+    try {
+      const fs = window.__INITIAL_STATE__?.featureSwitch;
+      if (!fs) return;
+      const merged = {
+        ...(fs.defaultConfig || {}),
+        ...(fs.user?.config || {}),
+      };
+      for (const [k, v] of Object.entries(merged)) {
+        if (v && typeof v === "object" && "value" in v) {
+          cachedSwitches[k] = Boolean(v.value);
+        } else if (typeof v === "boolean") {
+          cachedSwitches[k] = v;
+        }
+      }
+    } catch (_) {}
+  }
+
+  harvestInitialStateSwitches();
+  document.addEventListener("readystatechange", harvestInitialStateSwitches);
+  document.addEventListener("DOMContentLoaded", harvestInitialStateSwitches);
+
+  // Passive capture of GraphQL queryIds, featureSwitches, and fieldToggles from live X web requests.
   window.fetch = function (...args) {
     try {
+      harvestInitialStateSwitches();
       const rawUrl = typeof args[0] === "string" ? args[0] : args[0]?.url;
       if (rawUrl && rawUrl.includes("/i/api/graphql/")) {
         const u = new URL(rawUrl, location.origin);
@@ -23,13 +61,51 @@
         if (gqlIdx >= 0 && parts.length >= gqlIdx + 3) {
           const queryId = parts[gqlIdx + 1];
           const opName = parts[gqlIdx + 2];
-          if (!operationRegistry.has(opName)) {
+          let parsedFeatures = null;
+          let parsedToggles = null;
+          const fParam = u.searchParams.get("features");
+          const tParam = u.searchParams.get("fieldToggles");
+          if (fParam) {
+            try {
+              parsedFeatures = JSON.parse(fParam);
+            } catch (_) {}
+          }
+          if (tParam) {
+            try {
+              parsedToggles = JSON.parse(tParam);
+            } catch (_) {}
+          }
+          if (!parsedFeatures && typeof args[1]?.body === "string") {
+            try {
+              const bodyObj = JSON.parse(args[1].body);
+              if (bodyObj?.features && typeof bodyObj.features === "object") {
+                parsedFeatures = bodyObj.features;
+              }
+              if (bodyObj?.fieldToggles && typeof bodyObj.fieldToggles === "object") {
+                parsedToggles = bodyObj.fieldToggles;
+              }
+            } catch (_) {}
+          }
+          if (parsedFeatures && typeof parsedFeatures === "object") {
+            for (const [fk, fv] of Object.entries(parsedFeatures)) {
+              if (typeof fv === "boolean") {
+                cachedSwitches[fk] = fv;
+              }
+            }
+          }
+          const featureNames =
+            parsedFeatures && typeof parsedFeatures === "object" ? Object.keys(parsedFeatures) : [];
+          const fieldNames =
+            parsedToggles && typeof parsedToggles === "object" ? Object.keys(parsedToggles) : [];
+          const existing = operationRegistry.get(opName);
+          if (!existing || (existing.featureNames.length === 0 && featureNames.length > 0)) {
             operationRegistry.set(opName, {
               queryId,
               operationName: opName,
-              operationType: (args[1]?.method || "GET").toUpperCase() === "POST" ? "mutation" : "query",
-              featureNames: [],
-              fieldNames: [],
+              operationType:
+                (args[1]?.method || "GET").toUpperCase() === "POST" ? "mutation" : "query",
+              featureNames: featureNames.length > 0 ? featureNames : existing?.featureNames || [],
+              fieldNames: fieldNames.length > 0 ? fieldNames : existing?.fieldNames || [],
             });
           }
         }
@@ -54,22 +130,45 @@
     return webpackRequire;
   }
 
+  function registerCandidateOp(candidate) {
+    if (
+      !candidate ||
+      typeof candidate !== "object" ||
+      typeof candidate.queryId !== "string" ||
+      typeof candidate.operationName !== "string"
+    ) {
+      return false;
+    }
+    const featureNames = candidate.metadata?.featureSwitches || [];
+    const fieldNames = candidate.metadata?.fieldToggles || [];
+    const existing = operationRegistry.get(candidate.operationName);
+    if (!existing || featureNames.length >= existing.featureNames.length) {
+      operationRegistry.set(candidate.operationName, {
+        queryId: candidate.queryId,
+        operationName: candidate.operationName,
+        operationType: candidate.operationType || "query",
+        featureNames: featureNames.length > 0 ? featureNames : existing?.featureNames || [],
+        fieldNames: fieldNames.length > 0 ? fieldNames : existing?.fieldNames || [],
+      });
+    }
+    return true;
+  }
+
   function scanWebpackModules() {
+    harvestInitialStateSwitches();
     const req = hookWebpack();
     if (!req || !req.c) return;
     for (const mod of Object.values(req.c)) {
       const exp = mod && mod.exports;
       if (!exp || typeof exp !== "object") continue;
 
-      if (typeof exp.queryId === "string" && typeof exp.operationName === "string") {
-        operationRegistry.set(exp.operationName, {
-          queryId: exp.queryId,
-          operationName: exp.operationName,
-          operationType: exp.operationType || "query",
-          featureNames: exp.metadata?.featureSwitches || [],
-          fieldNames: exp.metadata?.fieldToggles || [],
-        });
+      if (registerCandidateOp(exp)) {
         continue;
+      }
+      for (const sub of Object.values(exp)) {
+        if (sub && typeof sub === "object") {
+          registerCandidateOp(sub);
+        }
       }
 
       if (!nativeGenTxId) {
@@ -109,11 +208,11 @@
     return match ? decodeURIComponent(match[1]) : null;
   }
 
-  function collectFeatureSwitches() {
-    const fs = window.__INITIAL_STATE__?.featureSwitch;
+  function collectFeatureSwitches(fallbackSwitches) {
+    harvestInitialStateSwitches();
     return {
-      ...(fs?.defaultConfig || {}),
-      ...(fs?.user?.config || {}),
+      ...(fallbackSwitches && typeof fallbackSwitches === "object" ? fallbackSwitches : {}),
+      ...cachedSwitches,
     };
   }
 
@@ -136,11 +235,25 @@
       method = "GET",
       variables = {},
       fallbackOp = null,
+      fallbackSwitches = null,
       extraFeatures = {},
       extraFieldToggles = {},
     } = payload;
 
-    const op = operationRegistry.get(opName) || fallbackOp;
+    const regOp = operationRegistry.get(opName);
+    const op = regOp
+      ? {
+          ...regOp,
+          featureNames:
+            regOp.featureNames && regOp.featureNames.length > 0
+              ? regOp.featureNames
+              : fallbackOp?.featureNames || [],
+          fieldNames:
+            regOp.fieldNames && regOp.fieldNames.length > 0
+              ? regOp.fieldNames
+              : fallbackOp?.fieldNames || [],
+        }
+      : fallbackOp;
     if (!op || !op.queryId) {
       throw new Error(`GraphQL operation not found in page runtime: ${opName}`);
     }
@@ -150,13 +263,13 @@
       throw new Error("Not signed in to x.com in Chrome (missing ct0 cookie)");
     }
 
-    const switches = collectFeatureSwitches();
+    const switches = collectFeatureSwitches(fallbackSwitches);
     const features = {};
     for (const name of op.featureNames || []) {
-      if (name === "responsive_web_grok_show_grok_translated_post") {
+      if (FORCE_TRUE_FEATURES.has(name)) {
         features[name] = true;
       } else if (Object.prototype.hasOwnProperty.call(switches, name)) {
-        features[name] = Boolean(switches[name]?.value);
+        features[name] = Boolean(switches[name]);
       } else {
         features[name] = false;
       }
@@ -165,7 +278,7 @@
 
     const fieldToggles = {};
     for (const name of op.fieldNames || []) {
-      fieldToggles[name] = name === "withArticleRichContentState";
+      fieldToggles[name] = FORCE_TRUE_FIELD_TOGGLES.has(name);
     }
     Object.assign(fieldToggles, extraFieldToggles);
 

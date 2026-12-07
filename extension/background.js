@@ -10,6 +10,20 @@ const X_WEB_BEARER =
 const GQL_OP_REGEX =
   /queryId:"([A-Za-z0-9_-]+)",operationName:"([^"]+)",operationType:"(query|mutation)",metadata:\{featureSwitches:\[([^\]]*)\],fieldToggles:\[([^\]]*)\]\}/g;
 
+const FORCE_TRUE_FEATURES = new Set([
+  "responsive_web_grok_show_grok_translated_post",
+  "longform_notetweets_consumption_enabled",
+  "longform_notetweets_rich_text_read_enabled",
+  "longform_notetweets_inline_media_enabled",
+  "articles_preview_enabled",
+  "responsive_web_twitter_article_tweet_consumption_enabled",
+  "rweb_tipjar_consumption_enabled",
+]);
+const FORCE_TRUE_FIELD_TOGGLES = new Set([
+  "withArticleRichContentState",
+  "withArticlePlainText",
+]);
+
 const FALLBACK_OPS = {
   FavoriteTweet: { queryId: "lI07N6Otwv1PhnEgXILM7A", operationName: "FavoriteTweet", operationType: "mutation", featureNames: [], fieldNames: [] },
   UnfavoriteTweet: { queryId: "ZYKSe-w7KEslx3JhSIk5LA", operationName: "UnfavoriteTweet", operationType: "mutation", featureNames: [], fieldNames: [] },
@@ -138,6 +152,13 @@ async function ensureDirectClient(forceReload = false) {
       ...(state?.featureSwitch?.defaultConfig || {}),
       ...(state?.featureSwitch?.user?.config || {}),
     };
+    const flatSwitches = {};
+    for (const [k, v] of Object.entries(switches)) {
+      flatSwitches[k] = Boolean(v && typeof v === "object" && "value" in v ? v.value : v);
+    }
+    for (const forced of FORCE_TRUE_FEATURES) {
+      flatSwitches[forced] = true;
+    }
     const uid = state?.session?.user_id;
     const rawViewer = uid ? state?.entities?.users?.entities?.[uid] : null;
     const viewer = uid
@@ -157,6 +178,9 @@ async function ensureDirectClient(forceReload = false) {
     for (const u of discoverChunkUrls(html, "bundle.HomeTimeline")) bundleUrls.add(u);
     for (const u of discoverChunkUrls(html, "bundle.Bookmarks")) bundleUrls.add(u);
     for (const u of discoverChunkUrls(html, "bundle.Notifications")) bundleUrls.add(u);
+    for (const u of discoverChunkUrls(html, "bundle.TweetDetail").slice(0, 2)) bundleUrls.add(u);
+    for (const u of discoverChunkUrls(html, "bundle.Search").slice(0, 2)) bundleUrls.add(u);
+    for (const u of discoverChunkUrls(html, "bundle.UserProfile").slice(0, 2)) bundleUrls.add(u);
 
     await Promise.all(
       [...bundleUrls].map(async (url) => {
@@ -170,7 +194,7 @@ async function ensureDirectClient(forceReload = false) {
       })
     );
 
-    const built = { ops, switches, viewer, loadedAt: Date.now() };
+    const built = { ops, switches, flatSwitches, viewer, loadedAt: Date.now() };
     directClient = built;
     directClientPromise = null;
     return built;
@@ -244,7 +268,7 @@ function sendToTabOnce(tabId, action, payload) {
   return new Promise((resolve) => {
     chrome.tabs.sendMessage(
       tabId,
-      { target: "termx-page", action, payload },
+      { target: "termx-page-v2", action, payload },
       (response) => {
         if (chrome.runtime.lastError) {
           resolve({ ok: false, error: chrome.runtime.lastError.message || "Tab sendMessage error" });
@@ -305,15 +329,15 @@ async function directFetchGraphql(opName, method, variables, forceReload = false
 
   const features = {};
   for (const name of op.featureNames || []) {
-    if (name === "responsive_web_grok_show_grok_translated_post") {
+    if (FORCE_TRUE_FEATURES.has(name)) {
       features[name] = true;
     } else {
-      features[name] = Boolean(client.switches[name]?.value);
+      features[name] = Boolean(client.flatSwitches?.[name]);
     }
   }
   const fieldToggles = {};
   for (const name of op.fieldNames || []) {
-    fieldToggles[name] = name === "withArticleRichContentState";
+    fieldToggles[name] = FORCE_TRUE_FIELD_TOGGLES.has(name);
   }
 
   const httpMethod = method.toUpperCase();
@@ -375,10 +399,10 @@ async function runGraphql(opName, method, variables, { requirePageTab = false } 
   const tabId = await findOrCreateXTab(requirePageTab);
   if (tabId) {
     let fallbackOp = directClient?.ops?.get(opName) || FALLBACK_OPS[opName] || null;
-    if (!fallbackOp) {
+    if (!fallbackOp || !directClient?.flatSwitches) {
       try {
         const client = await ensureDirectClient(false);
-        fallbackOp = client.ops.get(opName) || null;
+        fallbackOp = fallbackOp || client.ops.get(opName) || null;
       } catch (_) {}
     }
     const pageRes = await sendToTab(tabId, "graphql", {
@@ -386,6 +410,7 @@ async function runGraphql(opName, method, variables, { requirePageTab = false } 
       method,
       variables,
       fallbackOp,
+      fallbackSwitches: directClient?.flatSwitches || null,
     });
     if (pageRes.ok && pageRes.data?.json) {
       return {
@@ -403,6 +428,7 @@ async function runGraphql(opName, method, variables, { requirePageTab = false } 
           method,
           variables,
           fallbackOp: client.ops.get(opName) || FALLBACK_OPS[opName] || null,
+          fallbackSwitches: client.flatSwitches || null,
         });
         if (retryRes.ok && retryRes.data?.json) {
           return {
@@ -427,6 +453,7 @@ async function runGraphql(opName, method, variables, { requirePageTab = false } 
       method,
       variables,
       fallbackOp: client?.ops?.get(opName) || FALLBACK_OPS[opName] || null,
+      fallbackSwitches: client?.flatSwitches || null,
     });
     if (pageRes.ok && pageRes.data?.json) {
       return {
@@ -484,7 +511,52 @@ function extractUser(userNode) {
   };
 }
 
-function parseTweetObject(rawNode, depth = 0) {
+function extractArticleContent(tweet) {
+  const article = unwrapResult(tweet?.article?.article_results || tweet?.article);
+  if (!article || typeof article !== "object") return null;
+
+  const title = typeof article.title === "string" ? article.title.trim() : "";
+  const plainText =
+    typeof article.plain_text === "string" && article.plain_text.trim()
+      ? article.plain_text.trim()
+      : "";
+
+  let blocksText = "";
+  const blocks = article.content_state?.blocks;
+  if (!plainText && Array.isArray(blocks) && blocks.length > 0) {
+    blocksText = blocks
+      .map((b) => (typeof b?.text === "string" ? b.text.trimEnd() : ""))
+      .filter((line, idx, arr) => line.length > 0 || (idx > 0 && arr[idx - 1].length > 0))
+      .join("\n\n")
+      .trim();
+  }
+
+  const previewText =
+    typeof article.preview_text === "string" ? article.preview_text.trim() : "";
+  const fullBody = plainText || blocksText;
+  const body = fullBody || previewText;
+  if (!title && !body) return null;
+
+  const formatted =
+    title && body
+      ? `📄 ${title}\n\n${body}`
+      : title
+        ? `📄 ${title}`
+        : body;
+
+  const coverUrl =
+    article.cover_media?.media_info?.original_img_url ||
+    article.cover_media?.media_results?.result?.media_info?.original_img_url ||
+    null;
+
+  return {
+    text: formatted,
+    isTruncated: Boolean(!fullBody && previewText),
+    coverUrl,
+  };
+}
+
+function parseTweetObject(rawNode, retweetDepth = 0, quoteDepth = 0) {
   const tweet = unwrapResult(rawNode);
   if (!tweet || typeof tweet !== "object") return null;
   const typename = tweet.__typename;
@@ -495,10 +567,10 @@ function parseTweetObject(rawNode, depth = 0) {
   const restId = String(tweet.rest_id || legacy?.id_str || "");
   if (!restId || !legacy) return null;
 
-  // Handle pure Retweet wrapper: unwrap inner original tweet and attach reposted_by
-  if (depth < 2 && legacy.retweeted_status_result) {
+  // Handle pure Retweet wrapper: unwrap inner original tweet without consuming quoteDepth
+  if (retweetDepth < 2 && legacy.retweeted_status_result) {
     const reposter = extractUser(tweet.core?.user_results || tweet.author_results);
-    const inner = parseTweetObject(legacy.retweeted_status_result, depth + 1);
+    const inner = parseTweetObject(legacy.retweeted_status_result, retweetDepth + 1, quoteDepth);
     if (inner) {
       inner.reposted_by = reposter ? `${reposter.name} (@${reposter.handle})` : "Retweeted";
       return inner;
@@ -512,22 +584,36 @@ function parseTweetObject(rawNode, depth = 0) {
     verified: false,
   };
 
+  const noteResult = unwrapResult(tweet.note_tweet?.note_tweet_results);
+  const noteText =
+    typeof noteResult?.text === "string" && noteResult.text.trim() ? noteResult.text : null;
+  const articleInfo = extractArticleContent(tweet);
+
   let rawText =
-    tweet.note_tweet?.note_tweet_results?.result?.text ||
+    noteText ||
+    articleInfo?.text ||
     legacy.full_text ||
     legacy.text ||
     "";
 
-  // Replace t.co shortened links with expanded URLs where available and strip trailing media t.co links
+  const isTruncated = Boolean(
+    (tweet.note_tweet?.is_expandable && !noteText) || articleInfo?.isTruncated
+  );
+
+  // Replace t.co shortened links with expanded URLs across both note_tweet and legacy entities
   const urls = [];
-  const urlEntities =
-    tweet.note_tweet?.note_tweet_results?.result?.entity_set?.urls ||
-    legacy.entities?.urls ||
-    [];
+  const seenUrls = new Set();
+  const urlEntities = [
+    ...(noteResult?.entity_set?.urls || []),
+    ...(legacy.entities?.urls || []),
+  ];
   for (const u of urlEntities) {
     if (u?.url && u?.expanded_url) {
       rawText = rawText.split(u.url).join(u.expanded_url);
-      urls.push(u.expanded_url);
+      if (!seenUrls.has(u.expanded_url)) {
+        seenUrls.add(u.expanded_url);
+        urls.push(u.expanded_url);
+      }
     }
   }
 
@@ -557,10 +643,23 @@ function parseTweetObject(rawNode, depth = 0) {
       height: Number(m.original_info?.height || m.sizes?.large?.h || 0),
     });
   }
+  if (mediaList.length === 0 && articleInfo?.coverUrl) {
+    mediaList.push({
+      kind: "photo",
+      url: articleInfo.coverUrl,
+      video_url: null,
+      width: 0,
+      height: 0,
+    });
+  }
 
   let quoted = null;
-  if (depth < 1 && (tweet.quoted_status_result || legacy.quoted_status_result)) {
-    quoted = parseTweetObject(tweet.quoted_status_result || legacy.quoted_status_result, depth + 1);
+  if (quoteDepth < 1 && (tweet.quoted_status_result || legacy.quoted_status_result)) {
+    quoted = parseTweetObject(
+      tweet.quoted_status_result || legacy.quoted_status_result,
+      0,
+      quoteDepth + 1
+    );
   }
 
   const viewCountRaw = tweet.views?.count;
@@ -601,6 +700,7 @@ function parseTweetObject(rawNode, depth = 0) {
     created_at: legacy.created_at || "",
     lang: String(legacy.lang || ""),
     text: cleanedText,
+    is_truncated: isTruncated,
     translation,
     translation_source: translationSource,
     reply_count: Number(legacy.reply_count || 0),

@@ -1,7 +1,7 @@
 // Isolated-world relay between background service worker and MAIN-world page_bridge.js.
 (() => {
-  const CHANNEL_REQ = "termx.bridge.req.v1";
-  const CHANNEL_RES = "termx.bridge.res.v1";
+  const CHANNEL_REQ = "termx.bridge.req.v2";
+  const CHANNEL_RES = "termx.bridge.res.v2";
   const pending = new Map();
   let seq = 1;
 
@@ -22,7 +22,7 @@
   });
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (!message || message.target !== "termx-page") {
+    if (!message || message.target !== "termx-page-v2") {
       return false;
     }
     const reqId = seq++;

@@ -464,6 +464,40 @@ async fn upsert_tweets_in_tx(
         if force_bookmark {
             item.bookmarked = true;
         }
+        if let Ok(mut existing_rows) = conn
+            .query(
+                "SELECT json FROM tweets WHERE id = ?1",
+                params![item.id.as_str()],
+            )
+            .await
+            && let Ok(Some(row)) = existing_rows.next().await
+            && let Ok(raw_old) = row.get::<String>(0)
+            && let Ok(old_tw) = serde_json::from_str::<Tweet>(&raw_old)
+        {
+            if item.text.chars().count() > old_tw.text.chars().count() + 16
+                && item.translation.is_none()
+            {
+                let _ = conn
+                    .execute(
+                        "DELETE FROM translations WHERE tweet_id = ?1",
+                        params![item.id.as_str()],
+                    )
+                    .await;
+            }
+            if let (Some(new_q), Some(old_q)) = (&item.quoted, &old_tw.quoted)
+                && new_q.id == old_q.id
+                && new_q.text.chars().count() > old_q.text.chars().count() + 16
+                && new_q.translation.is_none()
+            {
+                let _ = conn
+                    .execute(
+                        "DELETE FROM translations WHERE tweet_id = ?1",
+                        params![new_q.id.as_str()],
+                    )
+                    .await;
+            }
+            item.preserve_richer_text_from(&old_tw);
+        }
         if let Some(tr) = &item.translation
             && !tr.is_empty()
         {

@@ -25,6 +25,10 @@ const BOOKMARK_COLOR: Color = Color::Yellow;
 const TRANSLATION_COLOR: Color = Color::LightCyan;
 const INLINE_IMG_HEIGHT: u16 = 10;
 const MIN_THREAD_SPLIT_WIDTH: u16 = 86;
+const TIMELINE_COLLAPSE_LINES: usize = 10;
+const TIMELINE_QUOTE_COLLAPSE_LINES: usize = 4;
+const THREAD_REPLY_COLLAPSE_LINES: usize = 14;
+const THREAD_REPLY_QUOTE_COLLAPSE_LINES: usize = 6;
 
 pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     app.media_slots.clear();
@@ -33,6 +37,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     app.thread_hitboxes.clear();
     app.timeline_quote_hitboxes.clear();
     app.thread_quote_hitboxes.clear();
+    app.timeline_expand_hitboxes.clear();
+    app.thread_expand_hitboxes.clear();
     app.sidebar_rect = Rect::default();
     app.timeline_rect = Rect::default();
     app.thread_rect = Rect::default();
@@ -202,7 +208,17 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
     };
 
     let kind = app.current_feed_kind().clone();
-    let (is_loading, is_loading_more, profile_header, tweets, selected, mut scroll_top) = {
+    let (
+        is_loading,
+        is_loading_more,
+        profile_header,
+        tweets,
+        selected,
+        mut scroll_top,
+        mut scroll_line_offset,
+        prev_vp_h,
+        prev_sel_h,
+    ) = {
         let view = app.feed_views.get(&kind);
         (
             view.is_some_and(|v| v.loading),
@@ -211,6 +227,9 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
             view.map_or_else(Vec::new, |v| v.tweets.clone()),
             view.map_or(0, |v| v.selected),
             view.map_or(0, |v| v.scroll_top),
+            view.map_or(0, |v| v.scroll_line_offset),
+            view.map_or(0, |v| v.last_viewport_height),
+            view.map_or(0, |v| v.selected_card_height),
         )
     };
 
@@ -218,6 +237,9 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
         format!(" {} 正在同步… ", app.spinner_char())
     } else if is_loading_more {
         format!(" {} 加载更多… ", app.spinner_char())
+    } else if prev_vp_h > 0 && prev_sel_h > prev_vp_h {
+        let max_off = prev_sel_h.saturating_sub(prev_vp_h);
+        format!(" ↕ 长文阅读 {}/{} · j/k 滚动 ", scroll_line_offset.min(max_off), max_off)
     } else {
         String::new()
     };
@@ -268,8 +290,11 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
 
     let mut hitboxes = Vec::new();
     let mut quote_hitboxes = Vec::new();
+    let mut expand_hitboxes = Vec::new();
     let mut slots = Vec::new();
     let mut untranslated = Vec::new();
+    let mut out_vp_h = 0_u16;
+    let mut out_sel_h = 0_u16;
     render_tweet_list(
         frame,
         inner,
@@ -278,17 +303,25 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
         selected.min(tweets.len() - 1),
         focused,
         &mut scroll_top,
+        &mut scroll_line_offset,
+        &mut out_vp_h,
+        &mut out_sel_h,
         app,
         &mut hitboxes,
         &mut quote_hitboxes,
+        &mut expand_hitboxes,
         &mut slots,
         &mut untranslated,
     );
     if let Some(view) = app.feed_views.get_mut(&kind) {
         view.scroll_top = scroll_top;
+        view.scroll_line_offset = scroll_line_offset;
+        view.last_viewport_height = out_vp_h;
+        view.selected_card_height = out_sel_h;
     }
     app.timeline_hitboxes = hitboxes;
     app.timeline_quote_hitboxes = quote_hitboxes;
+    app.timeline_expand_hitboxes = expand_hitboxes;
     if emit_media {
         app.media_slots.extend(slots);
         app.visible_untranslated.extend(untranslated);
@@ -303,18 +336,31 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
         Style::default().fg(MUTED)
     };
 
-    let Some((depth, focal_id, is_loading, is_loading_more, tweets, selected, mut scroll_top)) =
-        app.thread_stack.last().map(|t| {
-            (
-                app.thread_stack.len(),
-                t.focal_id.clone(),
-                t.loading,
-                t.loading_more,
-                t.tweets.clone(),
-                t.selected,
-                t.scroll_top,
-            )
-        })
+    let Some((
+        depth,
+        focal_id,
+        is_loading,
+        is_loading_more,
+        tweets,
+        selected,
+        mut scroll_top,
+        mut scroll_line_offset,
+        prev_vp_h,
+        prev_sel_h,
+    )) = app.thread_stack.last().map(|t| {
+        (
+            app.thread_stack.len(),
+            t.focal_id.clone(),
+            t.loading,
+            t.loading_more,
+            t.tweets.clone(),
+            t.selected,
+            t.scroll_top,
+            t.scroll_line_offset,
+            t.last_viewport_height,
+            t.selected_card_height,
+        )
+    })
     else {
         return;
     };
@@ -335,6 +381,9 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
         format!(" {} 正在加载评论… ", app.spinner_char())
     } else if is_loading_more {
         format!(" {} 加载更多回复… ", app.spinner_char())
+    } else if prev_vp_h > 0 && prev_sel_h > prev_vp_h {
+        let max_off = prev_sel_h.saturating_sub(prev_vp_h);
+        format!(" ↕ 长文阅读 {}/{} · j/k 滚动 ", scroll_line_offset.min(max_off), max_off)
     } else {
         String::new()
     };
@@ -358,8 +407,11 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
 
     let mut hitboxes = Vec::new();
     let mut quote_hitboxes = Vec::new();
+    let mut expand_hitboxes = Vec::new();
     let mut slots = Vec::new();
     let mut untranslated = Vec::new();
+    let mut out_vp_h = 0_u16;
+    let mut out_sel_h = 0_u16;
     render_tweet_list(
         frame,
         inner,
@@ -368,17 +420,25 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
         selected.min(tweets.len() - 1),
         focused,
         &mut scroll_top,
+        &mut scroll_line_offset,
+        &mut out_vp_h,
+        &mut out_sel_h,
         app,
         &mut hitboxes,
         &mut quote_hitboxes,
+        &mut expand_hitboxes,
         &mut slots,
         &mut untranslated,
     );
     if let Some(thread) = app.thread_stack.last_mut() {
         thread.scroll_top = scroll_top;
+        thread.scroll_line_offset = scroll_line_offset;
+        thread.last_viewport_height = out_vp_h;
+        thread.selected_card_height = out_sel_h;
     }
     app.thread_hitboxes = hitboxes;
     app.thread_quote_hitboxes = quote_hitboxes;
+    app.thread_expand_hitboxes = expand_hitboxes;
     if emit_media {
         app.media_slots.extend(slots);
         app.visible_untranslated.extend(untranslated);
@@ -394,15 +454,20 @@ fn render_tweet_list(
     selected: usize,
     pane_focused: bool,
     scroll_top: &mut usize,
+    scroll_line_offset: &mut u16,
+    out_viewport_h: &mut u16,
+    out_selected_h: &mut u16,
     app: &AppState,
     hitboxes: &mut Vec<(Rect, usize)>,
     quote_hitboxes: &mut Vec<(Rect, usize)>,
+    expand_hitboxes: &mut Vec<(Rect, usize)>,
     media_slots: &mut Vec<MediaSlot>,
     untranslated: &mut Vec<(String, String)>,
 ) {
     let inline_images = app.config.messages.images.inline();
     let spacing = app.config.messages.spacing;
     let focal_pos = focal_id.and_then(|fid| tweets.iter().position(|t| t.id == fid));
+    let in_thread_pane = focal_id.is_some();
 
     let card_layouts: Vec<PreparedCard> = tweets
         .iter()
@@ -416,27 +481,42 @@ fn render_tweet_list(
             prepare_card(
                 tw,
                 role,
+                in_thread_pane,
                 idx == selected,
                 pane_focused,
                 inner.width,
                 inline_images,
                 &app.hidden_translations,
+                &app.expanded_tweets,
+                &app.hydrating_tweets,
+                app.spinner_char(),
             )
         })
         .collect();
 
-    if selected < *scroll_top {
+    *out_viewport_h = inner.height;
+    let selected_h = card_layouts.get(selected).map_or(0, |c| c.total_height);
+    *out_selected_h = selected_h;
+
+    if selected_h > inner.height {
         *scroll_top = selected;
+        let max_off = selected_h.saturating_sub(inner.height);
+        *scroll_line_offset = (*scroll_line_offset).min(max_off);
     } else {
-        loop {
-            let span_height: u16 = card_layouts[*scroll_top..=selected]
-                .iter()
-                .map(|c| c.total_height + spacing)
-                .sum();
-            if span_height <= inner.height || *scroll_top >= selected {
-                break;
+        *scroll_line_offset = 0;
+        if selected < *scroll_top {
+            *scroll_top = selected;
+        } else {
+            loop {
+                let span_height: u16 = card_layouts[*scroll_top..=selected]
+                    .iter()
+                    .map(|c| c.total_height + spacing)
+                    .sum();
+                if span_height <= inner.height || *scroll_top >= selected {
+                    break;
+                }
+                *scroll_top += 1;
             }
-            *scroll_top += 1;
         }
     }
 
@@ -447,17 +527,40 @@ fn render_tweet_list(
         if cursor_y >= bottom_y {
             break;
         }
+        let skip_top = if idx == *scroll_top {
+            *scroll_line_offset
+        } else {
+            0
+        };
+        let remaining_card_h = card.total_height.saturating_sub(skip_top);
+        if remaining_card_h == 0 {
+            continue;
+        }
         let avail_h = bottom_y.saturating_sub(cursor_y);
-        let draw_h = card.total_height.min(avail_h);
+        let draw_h = remaining_card_h.min(avail_h);
         let card_rect = Rect::new(inner.x, cursor_y, inner.width, draw_h);
         hitboxes.push((card_rect, idx));
-        if let Some((q_start, q_len)) = card.quote_line_span {
-            let q_y = cursor_y.saturating_add(q_start);
-            if q_y < bottom_y {
-                let q_h = q_len.min(bottom_y.saturating_sub(q_y));
-                quote_hitboxes.push((Rect::new(inner.x, q_y, inner.width, q_h), idx));
-            }
-        }
+
+        let push_span_hitbox =
+            |span: Option<(u16, u16)>, target: &mut Vec<(Rect, usize)>| {
+                if let Some((s_start, s_len)) = span {
+                    let s_end = s_start.saturating_add(s_len);
+                    if s_end > skip_top {
+                        let vis_start = s_start.saturating_sub(skip_top);
+                        let vis_y = cursor_y.saturating_add(vis_start);
+                        if vis_y < bottom_y {
+                            let vis_len = s_end
+                                .saturating_sub(s_start.max(skip_top))
+                                .min(bottom_y.saturating_sub(vis_y));
+                            if vis_len > 0 {
+                                target.push((Rect::new(inner.x, vis_y, inner.width, vis_len), idx));
+                            }
+                        }
+                    }
+                }
+            };
+        push_span_hitbox(card.quote_line_span, quote_hitboxes);
+        push_span_hitbox(card.expand_line_span, expand_hitboxes);
 
         let tw_ref = &tweets[idx];
         if !app.hidden_translations.contains(&tw_ref.id) && tw_ref.needs_chinese_translation() {
@@ -478,8 +581,13 @@ fn render_tweet_list(
             frame.render_widget(Block::new().style(Style::default().bg(bg)), card_rect);
         }
 
+        let mut skip = skip_top;
         let mut row_y = cursor_y;
         for line in &card.top_lines {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
             if row_y >= bottom_y {
                 break;
             }
@@ -490,37 +598,45 @@ fn render_tweet_list(
             row_y += 1;
         }
 
-        if let Some((img_url, img_w, img_h)) = &card.inline_media
-            && row_y < bottom_y
-        {
-            let visible_img_h = (*img_h).min(bottom_y.saturating_sub(row_y));
-            let img_rect = Rect::new(
-                inner.x.saturating_add(2),
-                row_y,
-                (*img_w).min(inner.width.saturating_sub(3)),
-                visible_img_h,
-            );
-            media_slots.push(MediaSlot {
-                source: MediaSource::Url(img_url.clone()),
-                viewport: img_rect,
-                offset: 0,
-                size: Size::new(img_rect.width, *img_h),
-            });
-            if !app.media_paths.contains_key(img_url) {
-                let msg = if let Some(err) = app.media_failures.get(img_url) {
-                    format!("⚠ 图片加载失败: {err}")
-                } else {
-                    "🖼 正在加载配图预览… · 按 o 放大".to_owned()
-                };
-                frame.render_widget(
-                    Paragraph::new(msg).style(Style::default().fg(MUTED)),
-                    Rect::new(img_rect.x, img_rect.y, img_rect.width, 1),
+        if let Some((img_url, img_w, img_h)) = &card.inline_media {
+            if skip >= *img_h {
+                skip -= *img_h;
+            } else if row_y < bottom_y {
+                let img_skip = skip;
+                skip = 0;
+                let visible_img_h = (*img_h - img_skip).min(bottom_y.saturating_sub(row_y));
+                let img_rect = Rect::new(
+                    inner.x.saturating_add(2),
+                    row_y,
+                    (*img_w).min(inner.width.saturating_sub(3)),
+                    visible_img_h,
                 );
+                media_slots.push(MediaSlot {
+                    source: MediaSource::Url(img_url.clone()),
+                    viewport: img_rect,
+                    offset: -i16::try_from(img_skip).unwrap_or(0),
+                    size: Size::new(img_rect.width, *img_h),
+                });
+                if !app.media_paths.contains_key(img_url) {
+                    let msg = if let Some(err) = app.media_failures.get(img_url) {
+                        format!("⚠ 图片加载失败: {err}")
+                    } else {
+                        "🖼 正在加载配图预览… · 按 o 放大".to_owned()
+                    };
+                    frame.render_widget(
+                        Paragraph::new(msg).style(Style::default().fg(MUTED)),
+                        Rect::new(img_rect.x, img_rect.y, img_rect.width, 1),
+                    );
+                }
+                row_y = row_y.saturating_add(visible_img_h);
             }
-            row_y = row_y.saturating_add(visible_img_h);
         }
 
         for line in &card.bottom_lines {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
             if row_y >= bottom_y {
                 break;
             }
@@ -532,7 +648,7 @@ fn render_tweet_list(
         }
 
         cursor_y = cursor_y
-            .saturating_add(card.total_height)
+            .saturating_add(remaining_card_h)
             .saturating_add(spacing);
     }
 }
@@ -589,6 +705,7 @@ fn render_profile_banner(frame: &mut Frame<'_>, area: Rect, prof: &UserProfile) 
 struct PreparedCard {
     top_lines: Vec<Line<'static>>,
     quote_line_span: Option<(u16, u16)>,
+    expand_line_span: Option<(u16, u16)>,
     inline_media: Option<(String, u16, u16)>,
     bottom_lines: Vec<Line<'static>>,
     total_height: u16,
@@ -601,14 +718,19 @@ enum ThreadRole {
     FocalPost,
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn prepare_card(
     tw: &Tweet,
     role: ThreadRole,
+    in_thread_pane: bool,
     selected: bool,
     pane_focused: bool,
     width: u16,
     inline_images: bool,
     hidden_translations: &std::collections::HashSet<String>,
+    expanded_tweets: &std::collections::HashSet<String>,
+    hydrating_tweets: &std::collections::HashSet<String>,
+    spinner: &str,
 ) -> PreparedCard {
     let marker = if selected { "▌ " } else { "  " };
     let marker_style = if selected && pane_focused {
@@ -619,8 +741,30 @@ fn prepare_card(
         Style::default().fg(MUTED)
     };
     let text_width = usize::from(width.saturating_sub(3)).max(10);
+    let user_expanded = expanded_tweets.contains(&tw.id);
+    let auto_full = matches!(role, ThreadRole::FocalPost | ThreadRole::AncestorContext);
+    let show_full = auto_full || user_expanded;
+    let is_hydrating = hydrating_tweets.contains(&tw.id);
+
+    let max_main_lines = if show_full {
+        usize::MAX
+    } else if in_thread_pane {
+        THREAD_REPLY_COLLAPSE_LINES
+    } else {
+        TIMELINE_COLLAPSE_LINES
+    };
+    let max_quote_lines = if show_full {
+        usize::MAX
+    } else if in_thread_pane {
+        THREAD_REPLY_QUOTE_COLLAPSE_LINES
+    } else {
+        TIMELINE_QUOTE_COLLAPSE_LINES
+    };
 
     let mut top_lines = Vec::new();
+    let mut expand_line_span = None;
+    let mut hidden_main_lines = 0_usize;
+    let mut total_main_lines = 0_usize;
 
     match role {
         ThreadRole::AncestorContext => {
@@ -701,7 +845,9 @@ fn prepare_card(
         let prefix_width = prefix_first.width();
         let pad_next = " ".repeat(prefix_width);
         let tr_rows = wrap_cells(&clean_tr, text_width.saturating_sub(prefix_width).max(12));
-        for (i, row) in tr_rows.into_iter().enumerate() {
+        total_main_lines = tr_rows.len();
+        hidden_main_lines = total_main_lines.saturating_sub(max_main_lines);
+        for (i, row) in tr_rows.into_iter().take(max_main_lines).enumerate() {
             let prefix = if i == 0 {
                 prefix_first.clone()
             } else {
@@ -716,7 +862,10 @@ fn prepare_card(
     } else {
         let clean_body = crate::model::sanitize_terminal_text(&tw.text);
         if !clean_body.is_empty() {
-            for row in wrap_cells(&clean_body, text_width) {
+            let body_rows = wrap_cells(&clean_body, text_width);
+            total_main_lines = body_rows.len();
+            hidden_main_lines = total_main_lines.saturating_sub(max_main_lines);
+            for row in body_rows.into_iter().take(max_main_lines) {
                 top_lines.push(Line::from(vec![
                     Span::styled(marker.to_owned(), marker_style),
                     Span::raw(row),
@@ -725,7 +874,37 @@ fn prepare_card(
         }
     }
 
+    if is_hydrating {
+        let exp_y = u16::try_from(top_lines.len()).unwrap_or(0);
+        top_lines.push(Line::from(vec![
+            Span::styled(marker.to_owned(), marker_style),
+            Span::styled(
+                format!("{spinner} 正在加载完整帖子全文…"),
+                Style::default().fg(WARNING),
+            ),
+        ]));
+        expand_line_span = Some((exp_y, 1));
+    } else if !auto_full && (hidden_main_lines > 0 || tw.is_truncated) {
+        let exp_y = u16::try_from(top_lines.len()).unwrap_or(0);
+        let prompt = if hidden_main_lines > 0 && tw.is_truncated {
+            format!("▾ 显示更多 · 余下 {hidden_main_lines}+ 行 · 按 z 或点击展开全文")
+        } else if hidden_main_lines > 0 {
+            format!("▾ 显示更多 · 余下 {hidden_main_lines} 行 · 按 z 或点击展开全文")
+        } else {
+            "▾ 显示更多 · 按 z 或点击加载完整全文".to_owned()
+        };
+        top_lines.push(Line::from(vec![
+            Span::styled(marker.to_owned(), marker_style),
+            Span::styled(
+                prompt,
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        expand_line_span = Some((exp_y, 1));
+    }
+
     let mut quote_line_span = None;
+    let mut total_quote_lines = 0_usize;
     if let Some(q) = &tw.quoted {
         let q_start = u16::try_from(top_lines.len()).unwrap_or(0);
         let q_header = format!(
@@ -744,6 +923,7 @@ fn prepare_card(
                 .as_ref()
                 .is_some_and(|t| !t.trim().is_empty());
 
+        let hidden_quote_lines;
         if shown_quote_translation && let Some(q_tr) = &q.translation {
             let clean_qtr = crate::model::sanitize_terminal_text(q_tr);
             let q_tag = match q.translation_source.as_deref() {
@@ -753,11 +933,10 @@ fn prepare_card(
             let q_first = format!("│ {q_tag}: ");
             let q_pw = q_first.width();
             let q_next = format!("│ {}", " ".repeat(q_pw.saturating_sub(2)));
-            for (i, q_row) in wrap_cells(&clean_qtr, text_width.saturating_sub(q_pw).max(12))
-                .into_iter()
-                .take(5)
-                .enumerate()
-            {
+            let q_rows = wrap_cells(&clean_qtr, text_width.saturating_sub(q_pw).max(12));
+            total_quote_lines = q_rows.len();
+            hidden_quote_lines = total_quote_lines.saturating_sub(max_quote_lines);
+            for (i, q_row) in q_rows.into_iter().take(max_quote_lines).enumerate() {
                 let prefix = if i == 0 {
                     q_first.clone()
                 } else {
@@ -771,10 +950,10 @@ fn prepare_card(
             }
         } else {
             let q_text = crate::model::sanitize_terminal_text(&q.text);
-            for q_row in wrap_cells(&q_text, text_width.saturating_sub(3))
-                .into_iter()
-                .take(4)
-            {
+            let q_rows = wrap_cells(&q_text, text_width.saturating_sub(3));
+            total_quote_lines = q_rows.len();
+            hidden_quote_lines = total_quote_lines.saturating_sub(max_quote_lines);
+            for q_row in q_rows.into_iter().take(max_quote_lines) {
                 top_lines.push(Line::from(vec![
                     Span::styled(marker.to_owned(), marker_style),
                     Span::styled("│ ", Style::default().fg(MUTED)),
@@ -784,6 +963,49 @@ fn prepare_card(
         }
         let q_end = u16::try_from(top_lines.len()).unwrap_or(q_start);
         quote_line_span = Some((q_start, q_end.saturating_sub(q_start).max(1)));
+
+        if !auto_full && (hidden_quote_lines > 0 || q.is_truncated) {
+            let q_exp_y = u16::try_from(top_lines.len()).unwrap_or(0);
+            let q_prompt = if hidden_quote_lines > 0 {
+                format!("│ ▾ 引用余下 {hidden_quote_lines} 行 · 按 z 或点击展开 · 按 e 看原帖")
+            } else {
+                "│ ▾ 引用含更多长文 · 按 z 或点击展开 · 按 e 看原帖".to_owned()
+            };
+            top_lines.push(Line::from(vec![
+                Span::styled(marker.to_owned(), marker_style),
+                Span::styled(q_prompt, Style::default().fg(ACCENT)),
+            ]));
+            if expand_line_span.is_none() {
+                expand_line_span = Some((q_exp_y, 1));
+            }
+        }
+    }
+
+    let collapse_threshold_main = if in_thread_pane {
+        THREAD_REPLY_COLLAPSE_LINES
+    } else {
+        TIMELINE_COLLAPSE_LINES
+    };
+    let collapse_threshold_quote = if in_thread_pane {
+        THREAD_REPLY_QUOTE_COLLAPSE_LINES
+    } else {
+        TIMELINE_QUOTE_COLLAPSE_LINES
+    };
+    if !auto_full
+        && user_expanded
+        && !is_hydrating
+        && (total_main_lines > collapse_threshold_main
+            || total_quote_lines > collapse_threshold_quote)
+    {
+        let col_y = u16::try_from(top_lines.len()).unwrap_or(0);
+        top_lines.push(Line::from(vec![
+            Span::styled(marker.to_owned(), marker_style),
+            Span::styled(
+                "▴ 收起全文 · 按 z 或点击折叠",
+                Style::default().fg(ACCENT),
+            ),
+        ]));
+        expand_line_span = Some((col_y, 1));
     }
 
     let primary_media = tw
@@ -872,6 +1094,7 @@ fn prepare_card(
     PreparedCard {
         top_lines,
         quote_line_span,
+        expand_line_span,
         inline_media,
         bottom_lines,
         total_height: top_h + img_h + bot_h,
@@ -960,7 +1183,7 @@ fn render_compose_box(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 
     if app.compose_input.is_empty() && !focused {
         let hint = if app.compose_media.is_empty() {
-            "Enter 展开评论 · l 点赞 · r 回复 · Y 复制链接 · y 复制正文 · v 播视频 · b 书签 · ? 帮助"
+            "Enter 详情评论 · z 展开全文 · l 点赞 · r 回复 · Y 复制链接 · y 复制正文 · v 视频 · ? 帮助"
         } else {
             "草稿含待发图片 · 按 i 进入编辑框并按 Enter 直接发出"
         };

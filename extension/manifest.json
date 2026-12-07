@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TermX Browser Bridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Local Chrome bridge powering the TermX (tx) terminal client for X.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6HVRVg48yWL9hHEDajNpLjHS1WRtWAbSRlMusn7t2jn65bCUi/Xr9xwfGxtt6aM7Pm6NozHz7PWarYrGeDnw/i47Hf2un8PFtmlxjXnfNMWjWrC4gx9+QtAEMkB5SmLat5cBGA1ODta22nBidx+t7wW9jfXZJ07HZkXCvUDMAW/+T4LceiaeQCQ7azRNUiAvwBtAfeIEDu0SgEH9CTL+0dPNaaM2k4BP5Z/h9iMpraPALtHvkc0m/4i7IJ030sDAyd4ECtUr2SCUrq/f8Mm/4cGdEiHbZr6mlNWl4qAyCWVBZ0TDqPjTDVefKUM+WTezV7KXZqR3xnU484jsoQBbzwIDAQAB",
   "permissions": [

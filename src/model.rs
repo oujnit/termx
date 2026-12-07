@@ -66,6 +66,8 @@ pub struct Tweet {
     #[serde(default)]
     pub text: String,
     #[serde(default)]
+    pub is_truncated: bool,
+    #[serde(default)]
     pub translation: Option<String>,
     #[serde(default)]
     pub translation_source: Option<String>,
@@ -150,6 +152,74 @@ impl Tweet {
         }
         is_foreign_text(&self.text)
     }
+
+    pub fn upgrade_from_fuller(&mut self, incoming: &Self) -> bool {
+        let mut changed = false;
+        let cur_len = self.text.chars().count();
+        let new_len = incoming.text.chars().count();
+        if new_len > cur_len || (self.is_truncated && !incoming.is_truncated && new_len > 0) {
+            let much_longer = new_len > cur_len + 16;
+            self.text = incoming.text.clone();
+            self.is_truncated = incoming.is_truncated;
+            if incoming.urls.len() > self.urls.len() {
+                self.urls = incoming.urls.clone();
+            }
+            if incoming.media.len() > self.media.len() {
+                self.media = incoming.media.clone();
+            }
+            if incoming
+                .translation
+                .as_ref()
+                .is_some_and(|t| !t.trim().is_empty())
+            {
+                self.translation = incoming.translation.clone();
+                self.translation_source = incoming.translation_source.clone();
+            } else if much_longer {
+                self.translation = None;
+                self.translation_source = None;
+            }
+            changed = true;
+        }
+        match (&mut self.quoted, &incoming.quoted) {
+            (Some(cur_q), Some(new_q)) if cur_q.id == new_q.id => {
+                if cur_q.upgrade_from_fuller(new_q) {
+                    changed = true;
+                }
+            }
+            (None, Some(new_q)) => {
+                self.quoted = Some(new_q.clone());
+                changed = true;
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    pub fn preserve_richer_text_from(&mut self, existing: &Self) {
+        if !existing.is_truncated && existing.text.chars().count() > self.text.chars().count() {
+            self.text = existing.text.clone();
+            self.is_truncated = false;
+            if existing.urls.len() > self.urls.len() {
+                self.urls = existing.urls.clone();
+            }
+            if existing.media.len() > self.media.len() {
+                self.media = existing.media.clone();
+            }
+            if existing
+                .translation
+                .as_ref()
+                .is_some_and(|t| !t.trim().is_empty())
+            {
+                self.translation = existing.translation.clone();
+                self.translation_source = existing.translation_source.clone();
+            }
+        }
+        if let (Some(self_q), Some(ex_q)) = (&mut self.quoted, &existing.quoted)
+            && self_q.id == ex_q.id
+        {
+            self_q.preserve_richer_text_from(ex_q);
+        }
+    }
 }
 
 fn is_cjk_han(ch: char) -> bool {
@@ -200,6 +270,52 @@ mod tests {
         assert!(!is_foreign_text("在dy刷到一只啥猫"));
         assert!(!is_foreign_text("用 Rust 写 TUI 真的非常丝滑"));
         assert!(!is_foreign_text("https://x.com/someone/status/12345 @alice"));
+    }
+
+    #[test]
+    fn upgrades_truncated_tweets_and_preserves_full_text_on_refresh() {
+        let mut short = Tweet {
+            id: "42".to_owned(),
+            text: "这是一段被截断的预览文本，当尝试调用 Codex 等".to_owned(),
+            is_truncated: true,
+            translation: Some("旧截断译文".to_owned()),
+            quoted: Some(Box::new(Tweet {
+                id: "99".to_owned(),
+                text: "引用短预览".to_owned(),
+                is_truncated: true,
+                ..Tweet::default()
+            })),
+            ..Tweet::default()
+        };
+
+        let full = Tweet {
+            id: "42".to_owned(),
+            text: "这是一段被截断的预览文本，当尝试调用 Codex 等工具操作它时，完整长文后半段也被顺利拉取并展示了出来。".to_owned(),
+            is_truncated: false,
+            quoted: Some(Box::new(Tweet {
+                id: "99".to_owned(),
+                text: "引用短预览之后完整的被引用长推文全部内容。".to_owned(),
+                is_truncated: false,
+                ..Tweet::default()
+            })),
+            ..Tweet::default()
+        };
+
+        assert!(short.upgrade_from_fuller(&full));
+        assert!(!short.is_truncated);
+        assert_eq!(short.text, full.text);
+        assert!(short.translation.is_none());
+        assert_eq!(short.quoted.as_ref().unwrap().text, full.quoted.as_ref().unwrap().text);
+
+        let mut incoming_short = Tweet {
+            id: "42".to_owned(),
+            text: "这是一段被截断的预览文本".to_owned(),
+            is_truncated: true,
+            ..Tweet::default()
+        };
+        incoming_short.preserve_richer_text_from(&short);
+        assert_eq!(incoming_short.text, full.text);
+        assert!(!incoming_short.is_truncated);
     }
 }
 
@@ -302,6 +418,9 @@ pub enum BridgeCommand {
         cursor: Option<String>,
         append: bool,
     },
+    HydrateTweet {
+        tweet_id: String,
+    },
     ToggleLike {
         tweet_id: String,
         like: bool,
@@ -363,6 +482,10 @@ pub enum WorkerEvent {
         tweets: Vec<Tweet>,
         bottom_cursor: Option<String>,
         append: bool,
+    },
+    TweetHydrated {
+        focal_id: String,
+        tweets: Vec<Tweet>,
     },
     LikeConfirmed {
         tweet_id: String,
