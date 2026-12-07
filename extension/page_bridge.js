@@ -2,8 +2,8 @@
 // Extracts live GraphQL operation definitions, feature switches, and X's native
 // x-client-transaction-id generator directly from loaded Webpack modules.
 (() => {
-  const CHANNEL_REQ = "termx.bridge.req.v2";
-  const CHANNEL_RES = "termx.bridge.res.v2";
+  const CHANNEL_REQ = "termx.bridge.req.v3";
+  const CHANNEL_RES = "termx.bridge.res.v3";
   const X_WEB_BEARER =
     "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
 
@@ -174,29 +174,27 @@
       if (!nativeGenTxId) {
         const fns = Object.values(exp).filter((v) => typeof v === "function");
         if (fns.length >= 3 && fns.length <= 7) {
-          const hasMethodCheck = fns.some((f) => {
-            try {
-              return f.length === 1 && f("POST") === "POST" && f("TERMX_INVALID") === null;
-            } catch {
-              return false;
-            }
-          });
-          const hasHostCheck = fns.some((f) => {
-            try {
-              return (
-                f.length === 1 &&
-                f("https://x.com") === true &&
-                f("https://invalid.example") === false
-              );
-            } catch {
-              return false;
-            }
-          });
           const txFn = fns.find(
             (f) => f.length === 3 && f.constructor && f.constructor.name === "AsyncFunction"
           );
-          if (hasMethodCheck && hasHostCheck && txFn) {
-            nativeGenTxId = txFn;
+          if (txFn) {
+            // Pure static source inspection only — NEVER invoke unknown Webpack module functions!
+            const sources = fns.map((f) => {
+              try {
+                return Function.prototype.toString.call(f);
+              } catch {
+                return "";
+              }
+            });
+            const hasHostLiteral = sources.some(
+              (src) => src.includes("https://x.com") || src.includes("https://twitter.com")
+            );
+            const hasMethodLiteral = sources.some(
+              (src) => src.includes('"POST"') || src.includes("'POST'") || src.includes('"GET"')
+            );
+            if (hasHostLiteral && hasMethodLiteral) {
+              nativeGenTxId = txFn;
+            }
           }
         }
       }

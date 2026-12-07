@@ -181,6 +181,7 @@ async function ensureDirectClient(forceReload = false) {
     for (const u of discoverChunkUrls(html, "bundle.TweetDetail").slice(0, 2)) bundleUrls.add(u);
     for (const u of discoverChunkUrls(html, "bundle.Search").slice(0, 2)) bundleUrls.add(u);
     for (const u of discoverChunkUrls(html, "bundle.UserProfile").slice(0, 2)) bundleUrls.add(u);
+    for (const u of discoverChunkUrls(html, "bundle.Compose").slice(0, 2)) bundleUrls.add(u);
 
     await Promise.all(
       [...bundleUrls].map(async (url) => {
@@ -208,67 +209,29 @@ async function ensureDirectClient(forceReload = false) {
   }
 }
 
-async function findOrCreateXTab(createIfMissing) {
-  const tabs = await chrome.tabs.query({ url: "https://x.com/*" });
-  const activeCandidate =
-    tabs.find((t) => t.id && !t.discarded && t.status === "complete") ||
-    tabs.find((t) => t.id && !t.discarded);
-  if (activeCandidate?.id) {
-    if (activeCandidate.status !== "complete") {
-      await waitForTabComplete(activeCandidate.id, 12000);
-    }
-    return activeCandidate.id;
-  }
-  if (!createIfMissing) return null;
-
-  // Only create a background tab if at least one normal browser window is open,
-  // so we never pop up an unexpected window when Chrome is minimized/windowless on macOS.
-  const windows = await chrome.windows.getAll({ windowTypes: ["normal"] }).catch(() => []);
-  if (!windows || windows.length === 0) {
-    return null;
-  }
-
-  const created = await chrome.tabs.create({
-    url: "https://x.com/home",
-    active: false,
-    windowId: windows[0].id,
-  });
-  if (created.id) {
-    try {
-      await chrome.tabs.update(created.id, { muted: true, autoDiscardable: false });
-    } catch (_) {}
-    await waitForTabComplete(created.id, 15000);
-    await new Promise((r) => setTimeout(r, 600));
-    return created.id;
-  }
-  return null;
-}
-
-function waitForTabComplete(tabId, timeoutMs) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      chrome.tabs.onUpdated.removeListener(listener);
-      clearTimeout(timer);
-      resolve();
-    };
-    const listener = (id, info) => {
-      if (id === tabId && info.status === "complete") {
-        done();
-      }
-    };
-    const timer = setTimeout(done, timeoutMs);
-    chrome.tabs.onUpdated.addListener(listener);
-  });
+async function findExistingXTab() {
+  // Read-only lookup of an already-open normal x.com tab.
+  // NEVER call chrome.tabs.create or chrome.windows.create so we never pop up tabs or Grok entry redirects!
+  const tabs = await chrome.tabs.query({ url: "https://x.com/*" }).catch(() => []);
+  const isUsable = (t) =>
+    Boolean(
+      t &&
+        t.id &&
+        !t.discarded &&
+        t.status === "complete" &&
+        typeof t.url === "string" &&
+        !t.url.includes("/i/jf/") &&
+        !t.url.includes("/i/flow/")
+    );
+  const candidate = tabs.find(isUsable);
+  return candidate?.id || null;
 }
 
 function sendToTabOnce(tabId, action, payload) {
   return new Promise((resolve) => {
     chrome.tabs.sendMessage(
       tabId,
-      { target: "termx-page-v2", action, payload },
+      { target: "termx-page-v3", action, payload },
       (response) => {
         if (chrome.runtime.lastError) {
           resolve({ ok: false, error: chrome.runtime.lastError.message || "Tab sendMessage error" });
@@ -389,14 +352,14 @@ async function directFetchGraphql(opName, method, variables, forceReload = false
   return { json, viewer: client.viewer };
 }
 
-async function runGraphql(opName, method, variables, { requirePageTab = false } = {}) {
+async function runGraphql(opName, method, variables) {
   const ct0 = await getCt0Cookie();
   if (!ct0) {
     throw new Error("Chrome 中尚未登录 x.com，请先在 Chrome 打开 https://x.com 登录账号");
   }
 
-  // Prefer an existing x.com tab (or create a background tab when required for heavy mutations)
-  const tabId = await findOrCreateXTab(requirePageTab);
+  // Reuse an already-open normal x.com tab if one happens to exist; NEVER open a new tab.
+  const tabId = await findExistingXTab();
   if (tabId) {
     let fallbackOp = directClient?.ops?.get(opName) || FALLBACK_OPS[opName] || null;
     if (!fallbackOp || !directClient?.flatSwitches) {
@@ -418,51 +381,10 @@ async function runGraphql(opName, method, variables, { requirePageTab = false } 
         viewer: pageRes.data.viewer || directClient?.viewer || null,
       };
     }
-    if (requirePageTab) {
-      // Retry once with refreshed bundle metadata, and if tab messaging still fails,
-      // fall back to direct Service Worker GraphQL fetch so likes/bookmarks still succeed!
-      try {
-        const client = await ensureDirectClient(true);
-        const retryRes = await sendToTab(tabId, "graphql", {
-          opName,
-          method,
-          variables,
-          fallbackOp: client.ops.get(opName) || FALLBACK_OPS[opName] || null,
-          fallbackSwitches: client.flatSwitches || null,
-        });
-        if (retryRes.ok && retryRes.data?.json) {
-          return {
-            json: retryRes.data.json,
-            viewer: retryRes.data.viewer || client.viewer,
-          };
-        }
-      } catch (_) {}
-      return directFetchGraphql(opName, method, variables, false);
-    }
   }
 
-  // Tabless path via Service Worker direct fetch (works even when all Chrome windows are closed!).
-  try {
-    return await directFetchGraphql(opName, method, variables, false);
-  } catch (err) {
-    const bgTabId = await findOrCreateXTab(true);
-    if (!bgTabId) throw err;
-    const client = await ensureDirectClient(false).catch(() => null);
-    const pageRes = await sendToTab(bgTabId, "graphql", {
-      opName,
-      method,
-      variables,
-      fallbackOp: client?.ops?.get(opName) || FALLBACK_OPS[opName] || null,
-      fallbackSwitches: client?.flatSwitches || null,
-    });
-    if (pageRes.ok && pageRes.data?.json) {
-      return {
-        json: pageRes.data.json,
-        viewer: pageRes.data.viewer || client?.viewer || null,
-      };
-    }
-    throw err;
-  }
+  // Silent tabless Service Worker direct fetch — works with zero open tabs or windows!
+  return directFetchGraphql(opName, method, variables, false);
 }
 
 // --- JSON Normalization ---
@@ -1027,12 +949,7 @@ async function dispatchOp(msg) {
 
   if (op === "like" || op === "unlike") {
     const gqlOp = op === "like" ? "FavoriteTweet" : "UnfavoriteTweet";
-    const { json } = await runGraphql(
-      gqlOp,
-      "POST",
-      { tweet_id: String(msg.tweet_id) },
-      { requirePageTab: true }
-    );
+    const { json } = await runGraphql(gqlOp, "POST", { tweet_id: String(msg.tweet_id) });
     const errCode = json?.errors?.[0]?.code;
     if (json?.errors?.length && errCode !== 139 && errCode !== 144) {
       throw new Error(json.errors[0].message || `${gqlOp} failed`);
@@ -1042,12 +959,7 @@ async function dispatchOp(msg) {
 
   if (op === "bookmark" || op === "unbookmark") {
     const gqlOp = op === "bookmark" ? "CreateBookmark" : "DeleteBookmark";
-    const { json } = await runGraphql(
-      gqlOp,
-      "POST",
-      { tweet_id: String(msg.tweet_id) },
-      { requirePageTab: true }
-    );
+    const { json } = await runGraphql(gqlOp, "POST", { tweet_id: String(msg.tweet_id) });
     if (json?.errors?.length) {
       throw new Error(json.errors[0].message || `${gqlOp} failed`);
     }
@@ -1060,7 +972,7 @@ async function dispatchOp(msg) {
       op === "retweet"
         ? { tweet_id: String(msg.tweet_id), dark_request: false }
         : { source_tweet_id: String(msg.tweet_id), dark_request: false };
-    const { json } = await runGraphql(gqlOp, "POST", vars, { requirePageTab: true });
+    const { json } = await runGraphql(gqlOp, "POST", vars);
     if (json?.errors?.length) {
       throw new Error(json.errors[0].message || `${gqlOp} failed`);
     }
@@ -1106,9 +1018,7 @@ async function dispatchOp(msg) {
     if (msg.quote_url) {
       vars.attachment_url = String(msg.quote_url);
     }
-    const { json } = await runGraphql("CreateTweet", "POST", vars, {
-      requirePageTab: true,
-    });
+    const { json } = await runGraphql("CreateTweet", "POST", vars);
     if (json?.errors?.length && !json?.data?.create_tweet?.tweet_results) {
       throw new Error(json.errors[0].message || "发布推文失败");
     }
@@ -1143,7 +1053,7 @@ async function dispatchOp(msg) {
 
     // Tier 1: X official native Strato Grok / X translation service
     if (tweetId) {
-      const tabId = await findOrCreateXTab(false);
+      const tabId = await findExistingXTab();
       if (tabId) {
         const pageRes = await sendToTab(tabId, "translate_tweet", {
           tweetId,
