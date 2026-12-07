@@ -1,4 +1,4 @@
-//! Ratatui dual-pane interface, tweet cards, inline Kitty/iTerm2 media slots, and overlays.
+//! Ratatui three-pane adaptive interface: Sidebar + Timeline + Right Thread Detail Pane.
 
 use ratatui::{
     Frame,
@@ -23,10 +23,15 @@ const LIKE_COLOR: Color = Color::LightRed;
 const RETWEET_COLOR: Color = Color::LightGreen;
 const BOOKMARK_COLOR: Color = Color::Yellow;
 const INLINE_IMG_HEIGHT: u16 = 10;
+const MIN_THREAD_SPLIT_WIDTH: u16 = 86;
 
 pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     app.media_slots.clear();
-    app.card_hitboxes.clear();
+    app.timeline_hitboxes.clear();
+    app.thread_hitboxes.clear();
+    app.sidebar_rect = Rect::default();
+    app.timeline_rect = Rect::default();
+    app.thread_rect = Rect::default();
 
     let full = frame.area();
     if full.width < 20 || full.height < 6 {
@@ -49,34 +54,43 @@ pub fn render(frame: &mut Frame<'_>, app: &mut AppState) {
     app.compose_rect = rows[1];
     let status_area = rows[2];
 
-    let show_overlays_hiding_inline_media = !matches!(app.overlay, Overlay::None);
+    let emit_media = matches!(app.overlay, Overlay::None);
 
-    if app.sidebar_visible && main_area.width >= MIN_SPLIT_WIDTH {
+    let content_area = if app.sidebar_visible && main_area.width >= MIN_SPLIT_WIDTH {
         let side_w = app.config.sidebar.width_for(main_area.width);
-        let cols = Layout::horizontal([Constraint::Length(side_w), Constraint::Min(30)])
-            .split(main_area);
+        let cols =
+            Layout::horizontal([Constraint::Length(side_w), Constraint::Min(30)]).split(main_area);
         app.sidebar_rect = cols[0];
-        app.timeline_rect = cols[1];
         render_sidebar(frame, cols[0], app);
-        render_timeline_pane(
-            frame,
-            cols[1],
-            app,
-            !show_overlays_hiding_inline_media,
-        );
+        cols[1]
     } else if app.sidebar_visible && app.focus == Focus::Sidebar {
         app.sidebar_rect = main_area;
-        app.timeline_rect = Rect::default();
         render_sidebar(frame, main_area, app);
+        Rect::default()
     } else {
-        app.sidebar_rect = Rect::default();
-        app.timeline_rect = main_area;
-        render_timeline_pane(
-            frame,
-            main_area,
-            app,
-            !show_overlays_hiding_inline_media,
-        );
+        main_area
+    };
+
+    if content_area.width > 0 && content_area.height > 0 {
+        let has_thread = !app.thread_stack.is_empty();
+        if has_thread && content_area.width >= MIN_THREAD_SPLIT_WIDTH {
+            // Side-by-side master-detail split: Timeline on left, Thread & Replies on right!
+            let split = Layout::horizontal([
+                Constraint::Percentage(48),
+                Constraint::Percentage(52),
+            ])
+            .split(content_area);
+            app.timeline_rect = split[0];
+            app.thread_rect = split[1];
+            render_feed_pane(frame, split[0], app, emit_media);
+            render_thread_pane(frame, split[1], app, emit_media);
+        } else if has_thread && app.focused_is_thread() {
+            app.thread_rect = content_area;
+            render_thread_pane(frame, content_area, app, emit_media);
+        } else {
+            app.timeline_rect = content_area;
+            render_feed_pane(frame, content_area, app, emit_media);
+        }
     }
 
     render_compose_box(frame, rows[1], app);
@@ -174,13 +188,7 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     frame.render_widget(List::new(items), inner);
 }
 
-#[allow(clippy::too_many_lines)]
-fn render_timeline_pane(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    app: &mut AppState,
-    emit_media_slots: bool,
-) {
+fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_media: bool) {
     let focused = app.focus == Focus::Timeline && matches!(app.overlay, Overlay::None);
     let border_style = if focused {
         Style::default().fg(ACCENT)
@@ -188,25 +196,20 @@ fn render_timeline_pane(
         Style::default().fg(MUTED)
     };
 
-    let (pane_title, is_loading, is_loading_more, profile_header) =
-        if let Some(thread) = app.thread_stack.last() {
-            let depth = app.thread_stack.len();
-            let t = if depth > 1 {
-                format!(" Thread #{depth} · Esc 返回 ")
-            } else {
-                " Thread · Esc 返回时间线 ".to_owned()
-            };
-            (t, thread.loading, thread.loading_more, None)
-        } else {
-            let kind = app.current_feed_kind();
-            let view = app.feed_views.get(kind);
-            let loading = view.is_some_and(|v| v.loading);
-            let loading_more = view.is_some_and(|v| v.loading_more);
-            let prof = view.and_then(|v| v.profile.clone());
-            (format!(" {} ", kind.title()), loading, loading_more, prof)
-        };
+    let kind = app.current_feed_kind().clone();
+    let (is_loading, is_loading_more, profile_header, tweets, selected, mut scroll_top) = {
+        let view = app.feed_views.get(&kind);
+        (
+            view.is_some_and(|v| v.loading),
+            view.is_some_and(|v| v.loading_more),
+            view.and_then(|v| v.profile.clone()),
+            view.map_or_else(Vec::new, |v| v.tweets.clone()),
+            view.map_or(0, |v| v.selected),
+            view.map_or(0, |v| v.scroll_top),
+        )
+    };
 
-    let right_badge = if is_loading {
+    let bottom_badge = if is_loading {
         format!(" {} 正在同步… ", app.spinner_char())
     } else if is_loading_more {
         format!(" {} 加载更多… ", app.spinner_char())
@@ -215,12 +218,12 @@ fn render_timeline_pane(
     };
 
     let mut block = Block::new()
-        .title(pane_title)
+        .title(format!(" {} ", kind.title()))
         .borders(Borders::ALL)
         .border_style(border_style);
-    if !right_badge.is_empty() {
+    if !bottom_badge.is_empty() {
         block = block.title_bottom(Line::from(Span::styled(
-            right_badge,
+            bottom_badge,
             Style::default().fg(WARNING),
         )));
     }
@@ -240,12 +243,11 @@ fn render_timeline_pane(
         }
     }
 
-    let tweets = app.active_tweets().to_vec();
     if tweets.is_empty() {
         let empty_msg = if is_loading {
             format!("{} 正在通过 Chrome 桥接拉取推文…", app.spinner_char())
         } else if !app.bridge_connected {
-            "尚未连接 Chrome 桥接 · 请在终端运行 `tx extension install` 并在 Chrome 加载插件".to_owned()
+            "尚未连接 Chrome 桥接 · 请运行 `tx extension install` 并在 Chrome 加载插件".to_owned()
         } else if !app.signed_in {
             "Chrome 中尚未登录 X · 请在 Chrome 打开 https://x.com 登录账号".to_owned()
         } else {
@@ -259,67 +261,158 @@ fn render_timeline_pane(
         return;
     }
 
-    let selected = app.selected_index().min(tweets.len() - 1);
+    let mut hitboxes = Vec::new();
+    let mut slots = Vec::new();
+    render_tweet_list(
+        frame,
+        inner,
+        &tweets,
+        selected.min(tweets.len() - 1),
+        focused,
+        &mut scroll_top,
+        app,
+        &mut hitboxes,
+        &mut slots,
+    );
+    if let Some(view) = app.feed_views.get_mut(&kind) {
+        view.scroll_top = scroll_top;
+    }
+    app.timeline_hitboxes = hitboxes;
+    if emit_media {
+        app.media_slots.extend(slots);
+    }
+}
+
+fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_media: bool) {
+    let focused = app.focus == Focus::Thread && matches!(app.overlay, Overlay::None);
+    let border_style = if focused {
+        Style::default().fg(ACCENT)
+    } else {
+        Style::default().fg(MUTED)
+    };
+
+    let Some((depth, is_loading, is_loading_more, tweets, selected, mut scroll_top)) =
+        app.thread_stack.last().map(|t| {
+            (
+                app.thread_stack.len(),
+                t.loading,
+                t.loading_more,
+                t.tweets.clone(),
+                t.selected,
+                t.scroll_top,
+            )
+        })
+    else {
+        return;
+    };
+
+    let title = if depth > 1 {
+        format!(" 详情与评论 #{depth} · Left 上一层 · Esc 关闭 ")
+    } else {
+        " 详情与评论 · Left 回列表 · Esc 关闭 ".to_owned()
+    };
+
+    let bottom_badge = if is_loading {
+        format!(" {} 正在加载评论… ", app.spinner_char())
+    } else if is_loading_more {
+        format!(" {} 加载更多回复… ", app.spinner_char())
+    } else {
+        String::new()
+    };
+
+    let mut block = Block::new()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(border_style);
+    if !bottom_badge.is_empty() {
+        block = block.title_bottom(Line::from(Span::styled(
+            bottom_badge,
+            Style::default().fg(WARNING),
+        )));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 10 || inner.height < 2 || tweets.is_empty() {
+        return;
+    }
+
+    let mut hitboxes = Vec::new();
+    let mut slots = Vec::new();
+    render_tweet_list(
+        frame,
+        inner,
+        &tweets,
+        selected.min(tweets.len() - 1),
+        focused,
+        &mut scroll_top,
+        app,
+        &mut hitboxes,
+        &mut slots,
+    );
+    if let Some(thread) = app.thread_stack.last_mut() {
+        thread.scroll_top = scroll_top;
+    }
+    app.thread_hitboxes = hitboxes;
+    if emit_media {
+        app.media_slots.extend(slots);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tweet_list(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    tweets: &[Tweet],
+    selected: usize,
+    pane_focused: bool,
+    scroll_top: &mut usize,
+    app: &AppState,
+    hitboxes: &mut Vec<(Rect, usize)>,
+    media_slots: &mut Vec<MediaSlot>,
+) {
     let inline_images = app.config.messages.images.inline();
     let spacing = app.config.messages.spacing;
 
-    // Precompute card heights so we can keep `selected` comfortably inside viewport
     let card_layouts: Vec<PreparedCard> = tweets
         .iter()
         .enumerate()
-        .map(|(idx, tw)| prepare_card(tw, idx == selected, inner.width, inline_images, &app.media_paths))
+        .map(|(idx, tw)| prepare_card(tw, idx == selected, pane_focused, inner.width, inline_images))
         .collect();
 
-    let mut scroll_top = if let Some(thread) = app.thread_stack.last() {
-        thread.scroll_top
-    } else {
-        app.feed_views
-            .get(app.current_feed_kind())
-            .map_or(0, |v| v.scroll_top)
-    };
-
-    if selected < scroll_top {
-        scroll_top = selected;
+    if selected < *scroll_top {
+        *scroll_top = selected;
     } else {
         loop {
-            let span_height: u16 = card_layouts[scroll_top..=selected]
+            let span_height: u16 = card_layouts[*scroll_top..=selected]
                 .iter()
                 .map(|c| c.total_height + spacing)
                 .sum();
-            if span_height <= inner.height || scroll_top >= selected {
+            if span_height <= inner.height || *scroll_top >= selected {
                 break;
             }
-            scroll_top += 1;
+            *scroll_top += 1;
         }
-    }
-
-    if let Some(thread) = app.thread_stack.last_mut() {
-        thread.scroll_top = scroll_top;
-    } else if let Some(view) = app.feed_views.get_mut(&app.current_feed_kind().clone()) {
-        view.scroll_top = scroll_top;
     }
 
     let mut cursor_y = inner.y;
     let bottom_y = inner.y.saturating_add(inner.height);
 
-    for (idx, card) in card_layouts.iter().enumerate().skip(scroll_top) {
+    for (idx, card) in card_layouts.iter().enumerate().skip(*scroll_top) {
         if cursor_y >= bottom_y {
             break;
         }
         let avail_h = bottom_y.saturating_sub(cursor_y);
         let draw_h = card.total_height.min(avail_h);
         let card_rect = Rect::new(inner.x, cursor_y, inner.width, draw_h);
-        app.card_hitboxes.push((card_rect, idx));
+        hitboxes.push((card_rect, idx));
 
         let bg = app
             .config
             .messages
             .background(idx % 2 == 1, app.terminal_bg);
         if bg != Color::Reset {
-            frame.render_widget(
-                Block::new().style(Style::default().bg(bg)),
-                card_rect,
-            );
+            frame.render_widget(Block::new().style(Style::default().bg(bg)), card_rect);
         }
 
         let mut row_y = cursor_y;
@@ -344,14 +437,12 @@ fn render_timeline_pane(
                 (*img_w).min(inner.width.saturating_sub(3)),
                 visible_img_h,
             );
-            if emit_media_slots {
-                app.media_slots.push(MediaSlot {
-                    source: MediaSource::Url(img_url.clone()),
-                    viewport: img_rect,
-                    offset: 0,
-                    size: Size::new(img_rect.width, *img_h),
-                });
-            }
+            media_slots.push(MediaSlot {
+                source: MediaSource::Url(img_url.clone()),
+                viewport: img_rect,
+                offset: 0,
+                size: Size::new(img_rect.width, *img_h),
+            });
             if !app.media_paths.contains_key(img_url) {
                 let msg = if let Some(err) = app.media_failures.get(img_url) {
                     format!("⚠ 图片加载失败: {err}")
@@ -389,7 +480,9 @@ fn render_profile_banner(frame: &mut Frame<'_>, area: Rect, prof: &UserProfile) 
     lines.push(Line::from(vec![
         Span::styled(
             format!(" {} ", sanitize_terminal_line(&prof.name)),
-            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("@{}{badge}  ", prof.handle),
@@ -440,13 +533,15 @@ struct PreparedCard {
 fn prepare_card(
     tw: &Tweet,
     selected: bool,
+    pane_focused: bool,
     width: u16,
     inline_images: bool,
-    _media_paths: & std::collections::BTreeMap<String, std::path::PathBuf>,
 ) -> PreparedCard {
     let marker = if selected { "▌ " } else { "  " };
-    let marker_style = if selected {
+    let marker_style = if selected && pane_focused {
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+    } else if selected {
+        Style::default().fg(Color::Gray)
     } else {
         Style::default().fg(MUTED)
     };
@@ -544,8 +639,8 @@ fn prepare_card(
     let mut inline_media = None;
     if let Some(m) = primary_media {
         let badge = match m.kind.as_str() {
-            "video" => format!("🎬 视频封面 · 共 {media_count} 项 · o 预览 · l 播放"),
-            "gif" => "🎞 GIF 动图 · o 预览".to_owned(),
+            "video" => format!("🎬 视频封面 · 共 {media_count} 项 · o 预览 · w 播放"),
+            "gif" => "🎞 GIF 动图 · o 预览 · w 播放".to_owned(),
             _ if media_count > 1 => format!("🖼 共 {media_count} 张图片 · o 翻页预览 · O Finder"),
             _ => "🖼 图片 · o 放大 · O Finder".to_owned(),
         };
@@ -554,7 +649,7 @@ fn prepare_card(
             Span::styled(badge, Style::default().fg(Color::LightBlue)),
         ]));
         if inline_images && !m.url.is_empty() {
-            let slot_w = width.saturating_sub(4).clamp(16, 46);
+            let slot_w = width.saturating_sub(4).clamp(16, 44);
             inline_media = Some((m.url.clone(), slot_w, INLINE_IMG_HEIGHT));
         }
     }
@@ -567,7 +662,9 @@ fn prepare_card(
         Style::default().fg(MUTED)
     };
     let rt_style = if tw.retweeted {
-        Style::default().fg(RETWEET_COLOR).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(RETWEET_COLOR)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(MUTED)
     };
@@ -597,7 +694,9 @@ fn prepare_card(
     if !bm_label.is_empty() {
         stat_spans.push(Span::styled(
             bm_label.to_owned(),
-            Style::default().fg(BOOKMARK_COLOR).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(BOOKMARK_COLOR)
+                .add_modifier(Modifier::BOLD),
         ));
     }
     bottom_lines.push(Line::from(stat_spans));
@@ -652,7 +751,8 @@ fn render_compose_box(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
         ComposeTarget::NewPost => {}
         ComposeTarget::Reply { excerpt, .. } | ComposeTarget::Quote { excerpt, .. } => {
             if text_area.height > 1 {
-                let snippet = truncate_cells(excerpt, usize::from(text_area.width.saturating_sub(4)));
+                let snippet =
+                    truncate_cells(excerpt, usize::from(text_area.width.saturating_sub(4)));
                 frame.render_widget(
                     Paragraph::new(format!("↳ {snippet}")).style(Style::default().fg(MUTED)),
                     Rect::new(text_area.x, text_area.y, text_area.width, 1),
@@ -674,7 +774,7 @@ fn render_compose_box(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 
     if app.compose_input.is_empty() && !focused {
         frame.render_widget(
-            Paragraph::new("按 c 发新推 · 选中推文按 r 回复 · L 点赞 · b 加书签 · ? 帮助")
+            Paragraph::new("Enter 右侧展开评论 · l 点赞 · b 书签 · r 回复 · c 发推 · w 浏览器打开 · ? 帮助")
                 .style(Style::default().fg(MUTED)),
             text_area,
         );
@@ -758,7 +858,8 @@ fn render_statusline(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     };
 
     let right_width = u16::try_from(conn_text.width() + pos_text.width()).unwrap_or(20);
-    let cols = Layout::horizontal([Constraint::Min(10), Constraint::Length(right_width)]).split(area);
+    let cols =
+        Layout::horizontal([Constraint::Min(10), Constraint::Length(right_width)]).split(area);
 
     let left_line = Line::from(vec![
         Span::styled(
@@ -768,7 +869,10 @@ fn render_statusline(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
                 .bg(mode_bg)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" TermX ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            " TermX ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
         Span::styled(viewer_label, Style::default().fg(Color::White)),
         Span::styled(msg_part, Style::default().fg(WARNING)),
     ]);
@@ -817,7 +921,11 @@ fn render_overlay(frame: &mut Frame<'_>, full: Rect, app: &mut AppState) {
                 frame.set_cursor_position((cx, inner.y));
 
                 let mut items = Vec::new();
-                for (i, (cmd, desc)) in matches.iter().take(usize::from(inner.height.saturating_sub(1))).enumerate() {
+                for (i, (cmd, desc)) in matches
+                    .iter()
+                    .take(usize::from(inner.height.saturating_sub(1)))
+                    .enumerate()
+                {
                     let hi = i == (*candidate_idx % matches.len().max(1));
                     let st = if hi {
                         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
@@ -867,7 +975,7 @@ fn render_overlay(frame: &mut Frame<'_>, full: Rect, app: &mut AppState) {
                 })
                 .map(|e| {
                     Line::from(vec![
-                        Span::styled(format!(" {:<8}", e.context), Style::default().fg(WARNING)),
+                        Span::styled(format!(" {:<10}", e.context), Style::default().fg(WARNING)),
                         Span::styled(
                             format!(" {:<22}", e.keys),
                             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
@@ -889,10 +997,10 @@ fn render_overlay(frame: &mut Frame<'_>, full: Rect, app: &mut AppState) {
             let inner = block.inner(rect);
             frame.render_widget(block, rect);
 
-            let viewer_str = app
-                .viewer
-                .as_ref()
-                .map_or_else(|| "未检测到登录账号".to_owned(), |v| format!("{} · @{}", v.name, v.handle));
+            let viewer_str = app.viewer.as_ref().map_or_else(
+                || "未检测到登录账号".to_owned(),
+                |v| format!("{} · @{}", v.name, v.handle),
+            );
             let cfg_path = app
                 .config_path
                 .as_ref()
@@ -907,7 +1015,11 @@ fn render_overlay(frame: &mut Frame<'_>, full: Rect, app: &mut AppState) {
                         } else {
                             "未连接 · 运行 `tx extension install` 安装插件"
                         },
-                        Style::default().fg(if app.bridge_connected { Color::Green } else { WARNING }),
+                        Style::default().fg(if app.bridge_connected {
+                            Color::Green
+                        } else {
+                            WARNING
+                        }),
                     ),
                 ]),
                 Line::from(vec![
@@ -949,7 +1061,7 @@ fn render_overlay(frame: &mut Frame<'_>, full: Rect, app: &mut AppState) {
             let mode_hint = if *editing {
                 "输入正则实时匹配 · Enter 选结果 · Esc 关闭"
             } else {
-                "j/k 选择 · Enter 查看完整推文 · / 重新编辑"
+                "j/k 选择 · Enter 在右栏打开详情 · / 重新编辑"
             };
             let block = Block::new()
                 .title(format!(" 本地缓存与永久书签搜索 · {mode_hint} "))
@@ -1001,7 +1113,11 @@ fn render_overlay(frame: &mut Frame<'_>, full: Rect, app: &mut AppState) {
                 let hi = idx == *selected;
                 let bm = if tw.bookmarked { "★ " } else { "  " };
                 let line_text = truncate_cells(
-                    &format!("{bm}@{}  {}", tw.author_handle, sanitize_terminal_line(&tw.text)),
+                    &format!(
+                        "{bm}@{}  {}",
+                        tw.author_handle,
+                        sanitize_terminal_line(&tw.text)
+                    ),
                     usize::from(list_area.width.saturating_sub(2)),
                 );
                 let style = if hi {

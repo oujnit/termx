@@ -7,7 +7,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
-use yazi_term::event::{KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
+use yazi_term::event::{
+    KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use yazi_tty::{TTY, sequence::SetClipboard};
 
 use crate::input::TextInput;
@@ -21,6 +23,7 @@ use crate::model::{
 pub enum Focus {
     Sidebar,
     Timeline,
+    Thread,
     Compose,
 }
 
@@ -106,11 +109,12 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("search ", "搜索 X 全网实时推文，例如 :search rust tui"),
     ("user ", "查看指定用户主页，例如 :user @karpathy"),
     ("post", "撰写一条新推文"),
-    ("reply", "回复当前选中的推文"),
+    ("reply", "回复当前选中的推文或评论"),
     ("quote", "引用转发当前选中的推文"),
     ("like", "点赞或取消点赞选中推文"),
     ("bookmark", "收藏或取消收藏选中推文"),
     ("retweet", "转推或取消转推选中推文"),
+    ("open", "在系统浏览器打开当前选中推文"),
     ("refresh", "刷新当前信息流或评论串"),
     ("status", "查看 Chrome 桥接、登录账号与终端图形协议状态"),
     ("reload", "重新加载 config.lua 配置文件"),
@@ -121,6 +125,7 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
 pub struct AppState {
     pub should_quit: bool,
     pub focus: Focus,
+    pub last_content_focus: Focus,
     pub sidebar_visible: bool,
     pub feeds: Vec<FeedKind>,
     pub active_feed: usize,
@@ -152,8 +157,10 @@ pub struct AppState {
 
     pub sidebar_rect: Rect,
     pub timeline_rect: Rect,
+    pub thread_rect: Rect,
     pub compose_rect: Rect,
-    pub card_hitboxes: Vec<(Rect, usize)>,
+    pub timeline_hitboxes: Vec<(Rect, usize)>,
+    pub thread_hitboxes: Vec<(Rect, usize)>,
 
     count_prefix: u32,
     pending_g: Option<Instant>,
@@ -197,6 +204,7 @@ impl AppState {
         Self {
             should_quit: false,
             focus: Focus::Timeline,
+            last_content_focus: Focus::Timeline,
             sidebar_visible: true,
             feeds,
             active_feed: 0,
@@ -223,8 +231,10 @@ impl AppState {
             media_failures: BTreeMap::new(),
             sidebar_rect: Rect::default(),
             timeline_rect: Rect::default(),
+            thread_rect: Rect::default(),
             compose_rect: Rect::default(),
-            card_hitboxes: Vec::new(),
+            timeline_hitboxes: Vec::new(),
+            thread_hitboxes: Vec::new(),
             count_prefix: 0,
             pending_g: None,
             next_search_id: 1,
@@ -238,25 +248,44 @@ impl AppState {
     }
 
     #[must_use]
+    pub fn timeline_tweets(&self) -> &[Tweet] {
+        self.feed_views
+            .get(self.current_feed_kind())
+            .map_or(&[], |v| v.tweets.as_slice())
+    }
+
+    #[must_use]
+    pub fn timeline_selected(&self) -> usize {
+        self.feed_views
+            .get(self.current_feed_kind())
+            .map_or(0, |v| v.selected)
+    }
+
+    #[must_use]
+    pub fn focused_is_thread(&self) -> bool {
+        !self.thread_stack.is_empty()
+            && (self.focus == Focus::Thread
+                || (self.focus == Focus::Compose && self.last_content_focus == Focus::Thread))
+    }
+
+    #[must_use]
     pub fn active_tweets(&self) -> &[Tweet] {
-        if let Some(thread) = self.thread_stack.last() {
-            &thread.tweets
-        } else {
-            self.feed_views
-                .get(self.current_feed_kind())
-                .map_or(&[], |v| v.tweets.as_slice())
+        if self.focused_is_thread()
+            && let Some(thread) = self.thread_stack.last()
+        {
+            return &thread.tweets;
         }
+        self.timeline_tweets()
     }
 
     #[must_use]
     pub fn selected_index(&self) -> usize {
-        if let Some(thread) = self.thread_stack.last() {
-            thread.selected
-        } else {
-            self.feed_views
-                .get(self.current_feed_kind())
-                .map_or(0, |v| v.selected)
+        if self.focused_is_thread()
+            && let Some(thread) = self.thread_stack.last()
+        {
+            return thread.selected;
         }
+        self.timeline_selected()
     }
 
     #[must_use]
@@ -270,8 +299,12 @@ impl AppState {
         if self.posting {
             return true;
         }
-        if let Some(thread) = self.thread_stack.last() {
-            return thread.loading || thread.loading_more;
+        if self
+            .thread_stack
+            .last()
+            .is_some_and(|t| t.loading || t.loading_more)
+        {
+            return true;
         }
         self.feed_views
             .get(self.current_feed_kind())
@@ -301,6 +334,13 @@ impl AppState {
     pub fn set_status(&mut self, msg: impl Into<String>) {
         let clean = sanitize_terminal_line(&msg.into());
         self.status_message = Some((clean, Instant::now()));
+    }
+
+    fn set_content_focus(&mut self, target: Focus) {
+        self.focus = target;
+        if matches!(target, Focus::Timeline | Focus::Thread) {
+            self.last_content_focus = target;
+        }
     }
 
     pub fn apply_reloaded_config(&mut self, path: &Path) {
@@ -381,7 +421,8 @@ impl AppState {
                 latency_ms,
                 message,
             } => {
-                let newly_ready = connected && signed_in && (!self.bridge_connected || !self.signed_in);
+                let newly_ready =
+                    connected && signed_in && (!self.bridge_connected || !self.signed_in);
                 self.bridge_connected = connected;
                 self.signed_in = signed_in;
                 if viewer.is_some() {
@@ -472,7 +513,7 @@ impl AppState {
                 }
             }
             WorkerEvent::LikeConfirmed {
-                tweet_id,
+                tweet_id: _,
                 favorited,
             } => {
                 self.set_status(if favorited {
@@ -480,7 +521,6 @@ impl AppState {
                 } else {
                     "已取消点赞"
                 });
-                let _ = tweet_id;
             }
             WorkerEvent::LikeFailed {
                 tweet_id,
@@ -559,7 +599,12 @@ impl AppState {
                     text: String::new(),
                 });
                 self.compose_target = ComposeTarget::NewPost;
-                self.focus = Focus::Timeline;
+                let return_focus = if !self.thread_stack.is_empty() && reply_to_id.is_some() {
+                    Focus::Thread
+                } else {
+                    self.last_content_focus
+                };
+                self.set_content_focus(return_focus);
 
                 if let Some(created) = tweet {
                     if let Some(parent_id) = &reply_to_id {
@@ -707,7 +752,12 @@ impl AppState {
         let col = mouse.column;
         let row = mouse.row;
         let in_rect = |r: Rect| {
-            col >= r.x && col < r.x.saturating_add(r.width) && row >= r.y && row < r.y.saturating_add(r.height)
+            r.width > 0
+                && r.height > 0
+                && col >= r.x
+                && col < r.x.saturating_add(r.width)
+                && row >= r.y
+                && row < r.y.saturating_add(r.height)
         };
 
         match mouse.kind {
@@ -716,14 +766,28 @@ impl AppState {
                     self.move_sidebar(1);
                     return Vec::new();
                 }
-                return self.move_timeline_selection(2);
+                if in_rect(self.thread_rect) {
+                    self.set_content_focus(Focus::Thread);
+                    return self.move_active_selection(2);
+                }
+                if in_rect(self.timeline_rect) {
+                    self.set_content_focus(Focus::Timeline);
+                    return self.move_active_selection(2);
+                }
             }
             MouseEventKind::ScrollUp => {
                 if self.sidebar_visible && in_rect(self.sidebar_rect) {
                     self.move_sidebar(-1);
                     return Vec::new();
                 }
-                return self.move_timeline_selection(-2);
+                if in_rect(self.thread_rect) {
+                    self.set_content_focus(Focus::Thread);
+                    return self.move_active_selection(-2);
+                }
+                if in_rect(self.timeline_rect) {
+                    self.set_content_focus(Focus::Timeline);
+                    return self.move_active_selection(-2);
+                }
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if in_rect(self.compose_rect) {
@@ -739,29 +803,72 @@ impl AppState {
                     }
                     return Vec::new();
                 }
-                if in_rect(self.timeline_rect) {
-                    self.focus = Focus::Timeline;
-                    for (rect, idx) in &self.card_hitboxes {
+                if in_rect(self.thread_rect) {
+                    self.set_content_focus(Focus::Thread);
+                    for (rect, idx) in &self.thread_hitboxes {
                         if col >= rect.x
                             && col < rect.x.saturating_add(rect.width)
                             && row >= rect.y
                             && row < rect.y.saturating_add(rect.height)
                         {
-                            self.set_selected_index(*idx);
+                            if let Some(thread) = self.thread_stack.last_mut() {
+                                thread.selected = *idx;
+                            }
                             break;
+                        }
+                    }
+                    return Vec::new();
+                }
+                if in_rect(self.timeline_rect) {
+                    let was_timeline = self.focus == Focus::Timeline;
+                    let prev_sel = self.timeline_selected();
+                    self.set_content_focus(Focus::Timeline);
+                    let mut clicked_card = None;
+                    for (rect, idx) in &self.timeline_hitboxes {
+                        if col >= rect.x
+                            && col < rect.x.saturating_add(rect.width)
+                            && row >= rect.y
+                            && row < rect.y.saturating_add(rect.height)
+                        {
+                            clicked_card = Some(*idx);
+                            break;
+                        }
+                    }
+                    if let Some(idx) = clicked_card {
+                        self.set_timeline_selected(idx);
+                        // Clicking an already-selected timeline tweet (or clicking while the
+                        // right thread pane is already open) immediately opens/updates its thread!
+                        if (was_timeline && prev_sel == idx) || !self.thread_stack.is_empty() {
+                            return self.open_timeline_tweet_in_thread_pane();
                         }
                     }
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => {
-                if in_rect(self.timeline_rect) {
-                    for (rect, idx) in &self.card_hitboxes {
+                if in_rect(self.thread_rect) {
+                    self.set_content_focus(Focus::Thread);
+                    for (rect, idx) in &self.thread_hitboxes {
                         if col >= rect.x
                             && col < rect.x.saturating_add(rect.width)
                             && row >= rect.y
                             && row < rect.y.saturating_add(rect.height)
                         {
-                            self.set_selected_index(*idx);
+                            if let Some(thread) = self.thread_stack.last_mut() {
+                                thread.selected = *idx;
+                            }
+                            self.begin_reply();
+                            break;
+                        }
+                    }
+                } else if in_rect(self.timeline_rect) {
+                    self.set_content_focus(Focus::Timeline);
+                    for (rect, idx) in &self.timeline_hitboxes {
+                        if col >= rect.x
+                            && col < rect.x.saturating_add(rect.width)
+                            && row >= rect.y
+                            && row < rect.y.saturating_add(rect.height)
+                        {
+                            self.set_timeline_selected(*idx);
                             self.begin_reply();
                             break;
                         }
@@ -779,15 +886,15 @@ impl AppState {
             return Vec::new();
         }
 
-        // Global emergency quit on Ctrl-C when not in an overlay or compose
-        if key.modifiers.contains(Modifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C')) {
+        if key.modifiers.contains(Modifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
             if !matches!(self.overlay, Overlay::None) {
                 self.overlay = Overlay::None;
                 return Vec::new();
             }
             if self.focus == Focus::Compose {
                 let cmds = self.persist_active_draft();
-                self.focus = Focus::Timeline;
+                self.focus = self.last_content_focus;
                 return cmds;
             }
             self.should_quit = true;
@@ -797,7 +904,7 @@ impl AppState {
         if key.code == KeyCode::Fn(4) {
             self.sidebar_visible = !self.sidebar_visible;
             if !self.sidebar_visible && self.focus == Focus::Sidebar {
-                self.focus = Focus::Timeline;
+                self.set_content_focus(Focus::Timeline);
             }
             return Vec::new();
         }
@@ -810,12 +917,12 @@ impl AppState {
             return self.handle_compose_key(key);
         }
 
-        // Ctrl-R: refresh active view
-        if key.modifiers.contains(Modifiers::CONTROL) && matches!(key.code, KeyCode::Char('r' | 'R')) {
+        if key.modifiers.contains(Modifiers::CONTROL) && matches!(key.code, KeyCode::Char('r' | 'R'))
+        {
             return self.refresh_active_view();
         }
-        // Ctrl-F: open local regex search
-        if key.modifiers.contains(Modifiers::CONTROL) && matches!(key.code, KeyCode::Char('f' | 'F')) {
+        if key.modifiers.contains(Modifiers::CONTROL) && matches!(key.code, KeyCode::Char('f' | 'F'))
+        {
             self.open_local_search();
             return Vec::new();
         }
@@ -827,7 +934,6 @@ impl AppState {
             chars.next().is_none().then_some(first)
         });
 
-        // Handle pending `g` chord (`gg`)
         if self.pending_g.take().is_some() {
             if literal_char == Some('g') {
                 self.count_prefix = 0;
@@ -839,7 +945,6 @@ impl AppState {
             }
         }
 
-        // Numeric count prefix in navigation modes (`10j`, `20k`)
         if let Some(ch) = literal_char
             && ch.is_ascii_digit()
             && (ch != '0' || self.count_prefix > 0)
@@ -854,18 +959,9 @@ impl AppState {
 
         let count = self.take_count();
 
-        // Shared navigation keys
         match (key.code, literal_char) {
             (KeyCode::Tab, _) => {
-                if self.sidebar_visible {
-                    self.focus = match self.focus {
-                        Focus::Sidebar => Focus::Timeline,
-                        Focus::Timeline | Focus::Compose => {
-                            self.sidebar_cursor = self.active_feed;
-                            Focus::Sidebar
-                        }
-                    };
-                }
+                self.cycle_pane_focus();
                 return Vec::new();
             }
             (_, Some(':')) => {
@@ -907,7 +1003,27 @@ impl AppState {
         if self.focus == Focus::Sidebar {
             return self.handle_sidebar_key(key, literal_char, count);
         }
-        self.handle_timeline_key(key, literal_char, count)
+        self.handle_content_key(key, literal_char, count)
+    }
+
+    fn cycle_pane_focus(&mut self) {
+        let has_thread = !self.thread_stack.is_empty();
+        let next = match (self.focus, self.sidebar_visible, has_thread) {
+            (Focus::Sidebar, _, _) => Focus::Timeline,
+            (Focus::Timeline, _, true) => Focus::Thread,
+            (Focus::Timeline, true, false) => {
+                self.sidebar_cursor = self.active_feed;
+                Focus::Sidebar
+            }
+            (Focus::Timeline, false, false) => Focus::Timeline,
+            (Focus::Thread, true, _) => {
+                self.sidebar_cursor = self.active_feed;
+                Focus::Sidebar
+            }
+            (Focus::Thread, false, _) => Focus::Timeline,
+            (Focus::Compose, _, _) => self.last_content_focus,
+        };
+        self.set_content_focus(next);
     }
 
     fn handle_sidebar_key(
@@ -962,17 +1078,17 @@ impl AppState {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn handle_timeline_key(
+    fn handle_content_key(
         &mut self,
         key: KeyEvent,
         literal: Option<char>,
         count: i32,
     ) -> Vec<BridgeCommand> {
         match (key.code, literal) {
-            (KeyCode::Down, _) | (_, Some('j')) => self.move_timeline_selection(count),
-            (KeyCode::Up, _) | (_, Some('k')) => self.move_timeline_selection(-count),
-            (KeyCode::PageDown, _) => self.move_timeline_selection(5),
-            (KeyCode::PageUp, _) => self.move_timeline_selection(-5),
+            (KeyCode::Down, _) | (_, Some('j')) => self.move_active_selection(count),
+            (KeyCode::Up, _) | (_, Some('k')) => self.move_active_selection(-count),
+            (KeyCode::PageDown, _) => self.move_active_selection(5),
+            (KeyCode::PageUp, _) => self.move_active_selection(-5),
             (KeyCode::End, _) | (_, Some('G')) => {
                 let last = self.active_tweets().len().saturating_sub(1);
                 self.set_selected_index(last);
@@ -986,18 +1102,43 @@ impl AppState {
                 self.pending_g = Some(Instant::now());
                 Vec::new()
             }
-            (KeyCode::Escape | KeyCode::Left, _) | (_, Some('h')) => {
-                if self.thread_stack.pop().is_some() {
-                    return Vec::new();
-                }
-                if self.sidebar_visible {
+            (KeyCode::Left, _) | (_, Some('h')) => {
+                if self.focus == Focus::Thread {
+                    if self.thread_stack.len() > 1 {
+                        self.thread_stack.pop();
+                    } else {
+                        // Move focus back to center timeline while keeping right thread pane open!
+                        self.set_content_focus(Focus::Timeline);
+                    }
+                } else if self.sidebar_visible {
                     self.sidebar_cursor = self.active_feed;
                     self.focus = Focus::Sidebar;
                 }
                 Vec::new()
             }
-            (KeyCode::Enter | KeyCode::Right, _) => self.open_selected_thread(),
-            (_, Some('L' | ' ')) => self.toggle_selected_like(),
+            (KeyCode::Escape, _) => {
+                if self.focus == Focus::Thread {
+                    self.thread_stack.pop();
+                    if self.thread_stack.is_empty() {
+                        self.set_content_focus(Focus::Timeline);
+                    }
+                } else if !self.thread_stack.is_empty() {
+                    self.thread_stack.clear();
+                } else if self.sidebar_visible {
+                    self.sidebar_cursor = self.active_feed;
+                    self.focus = Focus::Sidebar;
+                }
+                Vec::new()
+            }
+            (KeyCode::Enter | KeyCode::Right, _) => {
+                if self.focus == Focus::Timeline {
+                    self.open_timeline_tweet_in_thread_pane()
+                } else {
+                    self.drill_down_thread_reply()
+                }
+            }
+            // Lowercase `l`, uppercase `L`, or `Space` all toggle Like!
+            (_, Some('l' | 'L' | ' ')) => self.toggle_selected_like(),
             (_, Some('b')) => self.toggle_selected_bookmark(),
             (_, Some('t')) => self.toggle_selected_retweet(),
             (_, Some('r' | 'i')) => {
@@ -1026,7 +1167,8 @@ impl AppState {
                 Vec::new()
             }
             (_, Some('O')) => self.reveal_selected_media_in_finder(),
-            (_, Some('l')) => {
+            // `w` opens the original tweet or video URL in the system browser
+            (_, Some('w')) => {
                 self.open_selected_in_browser();
                 Vec::new()
             }
@@ -1053,24 +1195,26 @@ impl AppState {
     fn handle_compose_key(&mut self, key: KeyEvent) -> Vec<BridgeCommand> {
         if key.code == KeyCode::Escape {
             let cmds = self.persist_active_draft();
-            if !matches!(self.compose_target, ComposeTarget::NewPost) && self.compose_input.is_empty() {
+            if !matches!(self.compose_target, ComposeTarget::NewPost)
+                && self.compose_input.is_empty()
+            {
                 self.compose_target = ComposeTarget::NewPost;
             }
-            self.focus = Focus::Timeline;
+            self.focus = self.last_content_focus;
             self.set_status("已退出编辑并保存本地草稿");
             return cmds;
         }
 
-        // Ctrl-J or Shift-Enter inserts a newline
-        if (key.modifiers.contains(Modifiers::CONTROL) && matches!(key.code, KeyCode::Char('j' | 'J')))
+        if (key.modifiers.contains(Modifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('j' | 'J')))
             || (key.code == KeyCode::Enter && key.modifiers.contains(Modifiers::SHIFT))
         {
             self.compose_input.insert('\n');
             return self.persist_active_draft();
         }
 
-        // Ctrl-S always sends; Enter sends when config.enter_sends is true
-        if (key.modifiers.contains(Modifiers::CONTROL) && matches!(key.code, KeyCode::Char('s' | 'S')))
+        if (key.modifiers.contains(Modifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('s' | 'S')))
             || (key.code == KeyCode::Enter && self.config.enter_sends)
         {
             return self.submit_compose();
@@ -1266,7 +1410,7 @@ impl AppState {
                     KeyCode::Enter => {
                         if let Some(tw) = results.get(*selected).cloned() {
                             self.overlay = Overlay::None;
-                            return self.push_thread_for_tweet(tw);
+                            return self.open_root_thread(tw);
                         }
                     }
                     _ => {}
@@ -1325,6 +1469,10 @@ impl AppState {
         if cmd == "retweet" {
             return self.toggle_selected_retweet();
         }
+        if cmd == "open" {
+            self.open_selected_in_browser();
+            return Vec::new();
+        }
         if let Some(rest) = cmd.strip_prefix("search ") {
             let q = rest.trim();
             if !q.is_empty() {
@@ -1370,7 +1518,7 @@ impl AppState {
         let kind = self.feeds[self.sidebar_cursor].clone();
         self.active_feed = self.sidebar_cursor;
         self.thread_stack.clear();
-        self.focus = Focus::Timeline;
+        self.set_content_focus(Focus::Timeline);
         let view = self.feed_views.entry(kind.clone()).or_default();
         if view.tweets.is_empty() && !view.loading {
             view.loading = true;
@@ -1393,6 +1541,9 @@ impl AppState {
         self.active_feed = next;
         self.sidebar_cursor = next;
         self.thread_stack.clear();
+        if self.focus == Focus::Thread {
+            self.set_content_focus(Focus::Timeline);
+        }
         let kind = self.feeds[next].clone();
         let view = self.feed_views.entry(kind.clone()).or_default();
         if view.tweets.is_empty() && !view.loading {
@@ -1416,7 +1567,7 @@ impl AppState {
         self.active_feed = idx;
         self.sidebar_cursor = idx;
         self.thread_stack.clear();
-        self.focus = Focus::Timeline;
+        self.set_content_focus(Focus::Timeline);
         let view = self.feed_views.entry(kind.clone()).or_default();
         view.loading = true;
         vec![BridgeCommand::LoadFeed {
@@ -1426,7 +1577,7 @@ impl AppState {
         }]
     }
 
-    fn move_timeline_selection(&mut self, delta: i32) -> Vec<BridgeCommand> {
+    fn move_active_selection(&mut self, delta: i32) -> Vec<BridgeCommand> {
         let len = self.active_tweets().len();
         if len == 0 {
             return Vec::new();
@@ -1441,21 +1592,30 @@ impl AppState {
         Vec::new()
     }
 
-    pub fn set_selected_index(&mut self, idx: usize) {
-        if let Some(thread) = self.thread_stack.last_mut() {
-            if !thread.tweets.is_empty() {
-                thread.selected = idx.min(thread.tweets.len() - 1);
-            }
-        } else if let Some(view) = self.feed_views.get_mut(&self.current_feed_kind().clone())
+    pub fn set_timeline_selected(&mut self, idx: usize) {
+        if let Some(view) = self.feed_views.get_mut(&self.current_feed_kind().clone())
             && !view.tweets.is_empty()
         {
             view.selected = idx.min(view.tweets.len() - 1);
         }
     }
 
+    pub fn set_selected_index(&mut self, idx: usize) {
+        if self.focused_is_thread() {
+            if let Some(thread) = self.thread_stack.last_mut()
+                && !thread.tweets.is_empty()
+            {
+                thread.selected = idx.min(thread.tweets.len() - 1);
+            }
+        } else {
+            self.set_timeline_selected(idx);
+        }
+    }
+
     fn maybe_load_more(&mut self) -> Vec<BridgeCommand> {
-        if let Some(thread) = self.thread_stack.last_mut() {
-            if !thread.loading
+        if self.focused_is_thread() {
+            if let Some(thread) = self.thread_stack.last_mut()
+                && !thread.loading
                 && !thread.loading_more
                 && thread.selected + 4 >= thread.tweets.len()
                 && let Some(cursor) = thread.bottom_cursor.clone()
@@ -1488,7 +1648,9 @@ impl AppState {
     }
 
     fn refresh_active_view(&mut self) -> Vec<BridgeCommand> {
-        if let Some(thread) = self.thread_stack.last_mut() {
+        if self.focused_is_thread()
+            && let Some(thread) = self.thread_stack.last_mut()
+        {
             thread.loading = true;
             let focal_id = thread.focal_id.clone();
             self.set_status("正在刷新评论串…");
@@ -1510,19 +1672,53 @@ impl AppState {
         }]
     }
 
-    fn open_selected_thread(&mut self) -> Vec<BridgeCommand> {
-        let Some(tw) = self.selected_tweet().cloned() else {
+    fn open_timeline_tweet_in_thread_pane(&mut self) -> Vec<BridgeCommand> {
+        let Some(tw) = self.timeline_tweets().get(self.timeline_selected()).cloned() else {
             return Vec::new();
         };
-        if let Some(top) = self.thread_stack.last()
-            && top.focal_id == tw.id
+        if self.thread_stack.len() == 1 && self.thread_stack[0].focal_id == tw.id {
+            self.set_content_focus(Focus::Thread);
+            return Vec::new();
+        }
+        self.open_root_thread(tw)
+    }
+
+    fn open_root_thread(&mut self, tw: Tweet) -> Vec<BridgeCommand> {
+        let focal_id = tw.id.clone();
+        self.thread_stack.clear();
+        self.thread_stack.push(ThreadView {
+            focal_id: focal_id.clone(),
+            tweets: vec![tw],
+            bottom_cursor: None,
+            loading: true,
+            loading_more: false,
+            selected: 0,
+            scroll_top: 0,
+        });
+        self.set_content_focus(Focus::Thread);
+        vec![BridgeCommand::LoadThread {
+            focal_id,
+            cursor: None,
+            append: false,
+        }]
+    }
+
+    fn drill_down_thread_reply(&mut self) -> Vec<BridgeCommand> {
+        let Some(tw) = self
+            .thread_stack
+            .last()
+            .and_then(|t| t.tweets.get(t.selected))
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        if self
+            .thread_stack
+            .last()
+            .is_some_and(|t| t.focal_id == tw.id)
         {
             return Vec::new();
         }
-        self.push_thread_for_tweet(tw)
-    }
-
-    fn push_thread_for_tweet(&mut self, tw: Tweet) -> Vec<BridgeCommand> {
         let focal_id = tw.id.clone();
         self.thread_stack.push(ThreadView {
             focal_id: focal_id.clone(),
@@ -1533,7 +1729,7 @@ impl AppState {
             selected: 0,
             scroll_top: 0,
         });
-        self.focus = Focus::Timeline;
+        self.set_content_focus(Focus::Thread);
         vec![BridgeCommand::LoadThread {
             focal_id,
             cursor: None,
@@ -1613,6 +1809,9 @@ impl AppState {
     }
 
     fn switch_compose_target(&mut self, target: ComposeTarget) {
+        if matches!(self.focus, Focus::Timeline | Focus::Thread) {
+            self.last_content_focus = self.focus;
+        }
         let prev_key = self.compose_target.draft_key();
         let prev_val = self.compose_input.value().to_owned();
         if prev_val.is_empty() {
@@ -1633,26 +1832,27 @@ impl AppState {
     }
 
     fn begin_reply(&mut self) {
-        let Some(tw) = self.selected_tweet() else {
+        let Some(tw) = self.selected_tweet().cloned() else {
             return;
         };
         let excerpt = sanitize_terminal_line(&tw.text);
         self.switch_compose_target(ComposeTarget::Reply {
-            tweet_id: tw.id.clone(),
-            author_handle: tw.author_handle.clone(),
+            tweet_id: tw.id,
+            author_handle: tw.author_handle,
             excerpt,
         });
     }
 
     fn begin_quote(&mut self) {
-        let Some(tw) = self.selected_tweet() else {
+        let Some(tw) = self.selected_tweet().cloned() else {
             return;
         };
         let excerpt = sanitize_terminal_line(&tw.text);
+        let permalink = tw.permalink();
         self.switch_compose_target(ComposeTarget::Quote {
-            tweet_id: tw.id.clone(),
-            author_handle: tw.author_handle.clone(),
-            permalink: tw.permalink(),
+            tweet_id: tw.id,
+            author_handle: tw.author_handle,
+            permalink,
             excerpt,
         });
     }
@@ -1732,7 +1932,11 @@ impl AppState {
             .media
             .first()
             .map(|m| m.url.clone())
-            .or_else(|| tw.quoted.as_ref().and_then(|q| q.media.first().map(|m| m.url.clone())));
+            .or_else(|| {
+                tw.quoted
+                    .as_ref()
+                    .and_then(|q| q.media.first().map(|m| m.url.clone()))
+            });
         let Some(url) = url else {
             self.set_status("当前推文没有可定位的媒体文件");
             return Vec::new();

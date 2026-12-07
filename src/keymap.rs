@@ -15,7 +15,7 @@ pub const DEFAULT_CONFIG_LUA: &str = r#"-- TermX declarative configuration. Relo
 return {
   ghost_text = "Enter 发送 · Ctrl-J 换行 · Esc 保存草稿返回",
   nerd_font = false,
-  sidebar = { width = 26, time_color = "cyan", unread_color = "yellow" },
+  sidebar = { width = 24, time_color = "cyan", unread_color = "yellow" },
   messages = { spacing = 0, alternating = true, images = "inline" },
   -- Pin extra feeds in the left sidebar ("@handle" for users, or any search query):
   feeds = {
@@ -43,7 +43,7 @@ impl Default for UserConfig {
             ghost_text: "Enter 发送 · Ctrl-J 换行 · Esc 保存草稿返回".to_owned(),
             nerd_font: false,
             sidebar: sidebar::Configuration {
-                width: 26,
+                width: 24,
                 ..sidebar::Configuration::default()
             },
             messages: transcript::Configuration::default(),
@@ -76,11 +76,18 @@ impl UserConfig {
             source.len() <= MAX_LUA_BYTES,
             "config.lua exceeds the 64 KiB limit"
         );
-        let lua = Lua::new_with(StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH, mlua::LuaOptions::default())?;
+        let lua = Lua::new_with(
+            StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH,
+            mlua::LuaOptions::default(),
+        )?;
         lua.set_memory_limit(MAX_LUA_MEMORY)?;
         lua.set_hook(
             mlua::HookTriggers::new().every_nth_instruction(100_000),
-            |_lua, _debug| Err(mlua::Error::RuntimeError("config.lua exceeded instruction budget".to_owned())),
+            |_lua, _debug| {
+                Err(mlua::Error::RuntimeError(
+                    "config.lua exceeded instruction budget".to_owned(),
+                ))
+            },
         )?;
         let value: mlua::Value = lua.load(&source).set_name("config.lua").eval()?;
         let cfg: Self = if matches!(value, mlua::Value::Nil) {
@@ -102,27 +109,28 @@ pub struct BindingHelp {
 }
 
 pub const HELP_ENTRIES: &[BindingHelp] = &[
-    BindingHelp { context: "全局", keys: "Tab / F4", description: "切换左右面板焦点 / 展开或收起侧边栏" },
+    BindingHelp { context: "全局", keys: "Tab / F4", description: "在侧栏、时间线、右侧评论栏间切换焦点 / 展开或收起侧栏" },
     BindingHelp { context: "全局", keys: ": / ? / q", description: "打开冒号命令栏 / 查看快捷键帮助 / 退出" },
     BindingHelp { context: "信息流栏", keys: "j / k 或 Up / Down", description: "上下选择信息流分组" },
     BindingHelp { context: "信息流栏", keys: "Enter 或 Right", description: "打开选中的信息流并进入推文列表" },
     BindingHelp { context: "信息流栏", keys: "[ / ]", description: "快捷切换上一个 / 下一个信息流" },
     BindingHelp { context: "信息流栏", keys: "x", description: "关闭动态打开的搜索流或用户主页流" },
-    BindingHelp { context: "推文流", keys: "j / k", description: "上下选择推文，支持 10j 等数字前缀，滑到底部自动加载下一页" },
-    BindingHelp { context: "推文流", keys: "G / g g", description: "跳到已加载底部 / 回到顶部第一条" },
-    BindingHelp { context: "推文流", keys: "Ctrl-R", description: "从 Chrome 桥接刷新当前流最新推文" },
-    BindingHelp { context: "推文流", keys: "Enter 或 Right", description: "打开当前推文的完整评论串与上下文" },
-    BindingHelp { context: "推文流", keys: "Esc 或 Left", description: "从评论串返回上一层，或退回左侧信息流栏" },
-    BindingHelp { context: "推文流", keys: "L 或 Space", description: "点赞 / 取消点赞当前选中推文" },
-    BindingHelp { context: "推文流", keys: "b", description: "加入书签 / 移除书签，同步保存至本地永久 SQLite 库" },
-    BindingHelp { context: "推文流", keys: "t", description: "转推 / 取消转推当前选中推文" },
-    BindingHelp { context: "推文流", keys: "c", description: "进入底部输入框撰写新推文" },
-    BindingHelp { context: "推文流", keys: "r 或 i", description: "直接评论回复当前选中的推文" },
-    BindingHelp { context: "推文流", keys: "Q", description: "引用转发当前选中的推文并配文" },
-    BindingHelp { context: "推文流", keys: "u", description: "打开当前推文作者的个人主页与历史推文" },
-    BindingHelp { context: "推文流", keys: "o / O", description: "全屏放大预览高清配图 / 在 Finder 中定位缓存原图" },
-    BindingHelp { context: "推文流", keys: "y / Y / l", description: "复制推文正文 / 复制推文链接 / 在系统浏览器打开原帖" },
-    BindingHelp { context: "推文流", keys: "/ 或 Ctrl-F", description: "打开本地缓存与永久书签的极速正则搜索" },
+    BindingHelp { context: "推文与评论", keys: "j / k", description: "上下选择推文或评论，支持 10j 数字前缀，滑到底部自动加载更多" },
+    BindingHelp { context: "推文与评论", keys: "G / g g", description: "跳到已加载底部 / 回到顶部第一条" },
+    BindingHelp { context: "推文与评论", keys: "Ctrl-R", description: "从 Chrome 桥接刷新当前流或评论串" },
+    BindingHelp { context: "推文与评论", keys: "Enter 或 Right", description: "在右侧分栏展开推文详情与完整评论区，评论区内可继续下钻" },
+    BindingHelp { context: "评论分栏", keys: "Left 或 h", description: "返回上一层子评论，或将焦点切回中间时间线继续对照浏览" },
+    BindingHelp { context: "评论分栏", keys: "Esc", description: "返回上一层子评论，顶层按 Esc 收起关闭右侧评论分栏" },
+    BindingHelp { context: "推文与评论", keys: "l 或 L 或 Space", description: "点赞 / 取消点赞当前选中推文或评论" },
+    BindingHelp { context: "推文与评论", keys: "b", description: "加入书签 / 移除书签，同步保存至本地永久 SQLite 库" },
+    BindingHelp { context: "推文与评论", keys: "t", description: "转推 / 取消转推当前选中推文" },
+    BindingHelp { context: "推文与评论", keys: "c", description: "进入底部输入框撰写新推文" },
+    BindingHelp { context: "推文与评论", keys: "r 或 i", description: "直接评论回复当前选中的推文或评论" },
+    BindingHelp { context: "推文与评论", keys: "Q", description: "引用转发当前选中的推文并配文" },
+    BindingHelp { context: "推文与评论", keys: "u", description: "打开当前推文作者的个人主页与历史推文" },
+    BindingHelp { context: "推文与评论", keys: "o / O", description: "全屏放大预览高清配图 / 在 Finder 中定位缓存原图" },
+    BindingHelp { context: "推文与评论", keys: "y / Y / w", description: "复制推文正文 / 复制推文链接 / 用系统浏览器打开原帖或视频" },
+    BindingHelp { context: "推文与评论", keys: "/ 或 Ctrl-F", description: "打开本地缓存与永久书签的极速正则搜索" },
     BindingHelp { context: "大图预览", keys: "[ / ] 或 Left / Right", description: "在同一条推文的多张高清配图之间翻页" },
     BindingHelp { context: "大图预览", keys: "O / Esc", description: "在 Finder 中定位原图 / 关闭大图预览" },
     BindingHelp { context: "编辑发布", keys: "Enter / Ctrl-J", description: "立即发布推文或回复 / 换行" },
