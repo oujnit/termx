@@ -455,5 +455,35 @@ mod tests {
         if let Some(out_path) = std::env::var_os("TERMX_CARD_TEST_OUT") {
             std::fs::write(out_path, &png).expect("write test card");
         }
+
+        // Verify portrait image (420x600, aspect 1.428) expands card height proportionally without squashing
+        let tmp_portrait = tempfile::Builder::new()
+            .suffix(".png")
+            .tempfile()
+            .expect("tmp portrait png");
+        let mut portrait_img = image::RgbaImage::new(420, 600);
+        for px in portrait_img.pixels_mut() {
+            *px = image::Rgba([60, 120, 210, 255]);
+        }
+        portrait_img
+            .save(tmp_portrait.path())
+            .expect("save portrait");
+        let p_url = "https://pbs.twimg.com/media/portrait.png".to_owned();
+        media_paths.insert(p_url.clone(), tmp_portrait.path().to_path_buf());
+
+        let mut p_tw = tw.clone();
+        p_tw.quoted = None;
+        p_tw.media = vec![TweetMedia {
+            kind: "photo".to_owned(),
+            url: p_url,
+            video_url: None,
+            width: 420,
+            height: 600,
+        }];
+        let (_p_png, p_w, p_h) =
+            render_tweet_card_png(&p_tw, true, false, &media_paths).expect("render portrait card");
+        assert_eq!(p_w, 1360);
+        // 576 * (600/420) = 823pt logical image height -> 2x Retina card height must exceed 1950px
+        assert!(p_h > 1950, "expected full portrait height >1950px, got {p_h}");
     }
 }

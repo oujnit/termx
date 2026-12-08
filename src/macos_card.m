@@ -129,7 +129,16 @@ static void drawImageRounded(
               operation:NSCompositingOperationSourceOver
                fraction:1.0];
     } else {
-        [img drawInRect:dstRect
+        CGFloat scale = MIN(dstRect.size.width / srcW, dstRect.size.height / srcH);
+        CGFloat fitW = srcW * scale;
+        CGFloat fitH = srcH * scale;
+        NSRect fitRect = NSMakeRect(
+            dstRect.origin.x + (dstRect.size.width - fitW) * 0.5,
+            dstRect.origin.y + (dstRect.size.height - fitH) * 0.5,
+            fitW,
+            fitH
+        );
+        [img drawInRect:fitRect
                fromRect:NSZeroRect
               operation:NSCompositingOperationSourceOver
                fraction:1.0];
@@ -142,6 +151,19 @@ static void drawImageRounded(
     borderPath.lineWidth = 0.8;
     [rgbaHex(0xFFFFFF, 0.10) setStroke];
     [borderPath stroke];
+}
+
+static NSSize computeSingleImageFitSize(NSBitmapImageRep *rep, CGFloat maxW, CGFloat maxH) {
+    if (!rep || rep.pixelsWide <= 0 || rep.pixelsHigh <= 0) {
+        return NSZeroSize;
+    }
+    CGFloat srcW = (CGFloat)rep.pixelsWide;
+    CGFloat srcH = (CGFloat)rep.pixelsHigh;
+    CGFloat scale = maxW / srcW;
+    if (srcH * scale > maxH) {
+        scale = maxH / srcH;
+    }
+    return NSMakeSize(MAX(1.0, round(srcW * scale)), MAX(1.0, round(srcH * scale)));
 }
 
 static void drawCircularAvatar(NSBitmapImageRep *rep, NSRect ovalRect) {
@@ -208,7 +230,9 @@ static void drawMediaGrid(
     CGFloat rad = 11.0;
 
     if (count == 1) {
-        drawImageRounded(reps[0], flipRect(x, topY, width, height, totalH), rad, false);
+        NSSize fitSz = computeSingleImageFitSize(reps[0], width, height);
+        CGFloat singleX = x + round((width - fitSz.width) * 0.5);
+        drawImageRounded(reps[0], flipRect(singleX, topY, fitSz.width, fitSz.height, totalH), rad, false);
     } else if (count == 2) {
         CGFloat colW = (width - gap) * 0.5;
         drawImageRounded(reps[0], flipRect(x, topY, colW, height, totalH), rad, true);
@@ -344,16 +368,14 @@ uint8_t *termx_macos_render_tweet_card_png(
 
         CGFloat mainMediaH = 0.0;
         if (mainReps.count == 1) {
-            CGFloat aspect = (CGFloat)mainReps[0].pixelsHigh / (CGFloat)mainReps[0].pixelsWide;
-            mainMediaH = round(contentW * aspect);
-            if (mainMediaH < 150.0) mainMediaH = 150.0;
-            if (mainMediaH > 580.0) mainMediaH = 580.0;
+            NSSize fitSz = computeSingleImageFitSize(mainReps[0], contentW, 1040.0);
+            mainMediaH = fitSz.height;
         } else if (mainReps.count == 2) {
-            mainMediaH = 228.0;
+            mainMediaH = 240.0;
         } else if (mainReps.count == 3) {
-            mainMediaH = 272.0;
+            mainMediaH = 284.0;
         } else if (mainReps.count >= 4) {
-            mainMediaH = 316.0;
+            mainMediaH = 328.0;
         }
         if (mainMediaH > 0) cursorY += mainMediaH + 14.0;
 
@@ -365,6 +387,7 @@ uint8_t *termx_macos_render_tweet_card_png(
         NSBitmapImageRep *qMediaRep = nil;
         CGFloat qTrLabelH = 0.0;
         CGFloat qBodyH = 0.0;
+        NSSize qMediaSz = NSZeroSize;
         CGFloat qMediaH = 0.0;
         CGFloat quoteBoxH = 0.0;
 
@@ -382,10 +405,8 @@ uint8_t *termx_macos_render_tweet_card_png(
             }
             qMediaRep = loadBitmapRep(nsStr(spec->quoted_media_path));
             if (qMediaRep) {
-                CGFloat qAspect = (CGFloat)qMediaRep.pixelsHigh / (CGFloat)qMediaRep.pixelsWide;
-                qMediaH = round(qInnerW * qAspect);
-                if (qMediaH < 120.0) qMediaH = 120.0;
-                if (qMediaH > 290.0) qMediaH = 290.0;
+                qMediaSz = computeSingleImageFitSize(qMediaRep, qInnerW, 680.0);
+                qMediaH = qMediaSz.height;
             }
 
             quoteBoxH = qPad + 20.0; // quoted author row
@@ -591,7 +612,8 @@ uint8_t *termx_macos_render_tweet_card_png(
 
             if (qMediaRep && qMediaH > 0) {
                 qY += 10.0;
-                drawImageRounded(qMediaRep, flipRect(qX, qY, qInnerW, qMediaH, totalH), 9.0, false);
+                CGFloat qImgX = qX + round((qInnerW - qMediaSz.width) * 0.5);
+                drawImageRounded(qMediaRep, flipRect(qImgX, qY, qMediaSz.width, qMediaSz.height, totalH), 9.0, false);
             }
 
             drawY += quoteBoxH + 14.0;
