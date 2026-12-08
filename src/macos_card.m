@@ -8,6 +8,34 @@
 #include <string.h>
 
 typedef struct {
+    const char *reply_to;
+    const char *author_name;
+    const char *author_handle;
+    bool author_verified;
+    const char *author_avatar_path;
+    const char *translation_label;
+    const char *body_text;
+    bool is_translation;
+    const char *media_paths[4];
+    size_t media_count;
+    const char *sensitive_warning_text;
+    bool has_quoted;
+    const char *quoted_author_name;
+    const char *quoted_author_handle;
+    bool quoted_verified;
+    const char *quoted_avatar_path;
+    const char *quoted_translation_label;
+    const char *quoted_body_text;
+    bool quoted_is_translation;
+    const char *quoted_media_path;
+    const char *quoted_sensitive_warning_text;
+    const char *meta_line;
+    size_t omitted_after_count;
+} TermxContextTweetSpec;
+
+typedef struct {
+    const TermxContextTweetSpec *ancestors;
+    size_t ancestor_count;
     const char *reposted_by;
     const char *reply_to;
     const char *author_name;
@@ -201,6 +229,34 @@ static void drawCircularAvatar(NSBitmapImageRep *rep, NSRect ovalRect) {
     [ring stroke];
 }
 
+static void drawAvatarOrFallback(
+    NSBitmapImageRep *rep,
+    NSString *authorName,
+    NSRect ovalRect,
+    uint32_t startRgb,
+    uint32_t endRgb
+) {
+    if (rep) {
+        drawCircularAvatar(rep, ovalRect);
+        return;
+    }
+    NSBezierPath *avatarCircle = [NSBezierPath bezierPathWithOvalInRect:ovalRect];
+    NSGradient *avatarGrad = [[NSGradient alloc] initWithStartingColor:rgbaHex(startRgb, 1.0)
+                                                           endingColor:rgbaHex(endRgb, 1.0)];
+    [avatarGrad drawInBezierPath:avatarCircle angle:-45.0];
+
+    NSString *safeName = (authorName && authorName.length > 0) ? authorName : @"X";
+    NSRange firstCluster = [safeName rangeOfComposedCharacterSequenceAtIndex:0];
+    NSString *initial = [[safeName substringWithRange:firstCluster] uppercaseString];
+    NSAttributedString *initAttr = makeStyledText(initial, 19.0, NSFontWeightBold, [NSColor whiteColor], 0.0, NSLineBreakByClipping);
+    NSSize initSize = [initAttr size];
+    NSPoint initPt = NSMakePoint(
+        round(ovalRect.origin.x + (ovalRect.size.width - initSize.width) * 0.5),
+        round(ovalRect.origin.y + (ovalRect.size.height - initSize.height) * 0.5)
+    );
+    [initAttr drawAtPoint:initPt];
+}
+
 static CGImageRef createCrispQRCodeCGImage(NSString *urlText) {
     if (!urlText || urlText.length == 0) return NULL;
     NSData *data = [urlText dataUsingEncoding:NSUTF8StringEncoding];
@@ -214,7 +270,6 @@ static CGImageRef createCrispQRCodeCGImage(NSString *urlText) {
     CIImage *rawQr = qrFilter.outputImage;
     if (!rawQr) return NULL;
 
-    // Tint modules to deep slate (#0F172A) on soft silver-white (#EBF1F8) for 100% scanner contrast
     CIFilter *colorFilter = [CIFilter filterWithName:@"CIFalseColor"];
     CIImage *coloredQr = rawQr;
     if (colorFilter) {
@@ -308,7 +363,8 @@ static void drawMediaGrid(
     CGFloat topY,
     CGFloat width,
     CGFloat height,
-    CGFloat totalH
+    CGFloat totalH,
+    bool alignLeftSingle
 ) {
     NSUInteger count = reps.count;
     if (count == 0) return;
@@ -317,7 +373,7 @@ static void drawMediaGrid(
 
     if (count == 1) {
         NSSize fitSz = computeSingleImageFitSize(reps[0], width, height);
-        CGFloat singleX = x + round((width - fitSz.width) * 0.5);
+        CGFloat singleX = alignLeftSingle ? x : (x + round((width - fitSz.width) * 0.5));
         drawImageRounded(reps[0], flipRect(singleX, topY, fitSz.width, fitSz.height, totalH), rad, false);
     } else if (count == 2) {
         CGFloat colW = (width - gap) * 0.5;
@@ -338,6 +394,186 @@ static void drawMediaGrid(
         drawImageRounded(reps[3], flipRect(x + colW + gap, topY + rowH + gap, colW, rowH, totalH), rad, true);
     }
 }
+
+static void drawThreadSpineLine(CGFloat centerX, CGFloat topY, CGFloat bottomY, CGFloat totalH) {
+    if (bottomY <= topY + 2.0) return;
+    NSBezierPath *line = [NSBezierPath bezierPath];
+    [line moveToPoint:NSMakePoint(centerX, totalH - topY)];
+    [line lineToPoint:NSMakePoint(centerX, totalH - bottomY)];
+    line.lineWidth = 2.4;
+    line.lineCapStyle = NSLineCapStyleRound;
+    [rgbaHex(0x3B5175, 0.92) setStroke];
+    [line stroke];
+}
+
+@interface TermxPreparedQuote : NSObject
+@property (nonatomic, copy) NSString *authorName;
+@property (nonatomic, copy) NSString *authorHandle;
+@property (nonatomic, assign) bool verified;
+@property (nonatomic, strong) NSBitmapImageRep *avatarRep;
+@property (nonatomic, strong) NSAttributedString *trLabelAttr;
+@property (nonatomic, assign) CGFloat trLabelH;
+@property (nonatomic, strong) NSAttributedString *bodyAttr;
+@property (nonatomic, assign) CGFloat bodyH;
+@property (nonatomic, copy) NSString *sensitiveText;
+@property (nonatomic, strong) NSBitmapImageRep *mediaRep;
+@property (nonatomic, assign) NSSize mediaSz;
+@property (nonatomic, assign) CGFloat mediaH;
+@property (nonatomic, assign) CGFloat pad;
+@property (nonatomic, assign) CGFloat boxW;
+@property (nonatomic, assign) CGFloat boxH;
+@end
+
+@implementation TermxPreparedQuote
+@end
+
+static TermxPreparedQuote *prepareQuotedBox(
+    bool hasQuoted,
+    const char *rawAuthorName,
+    const char *rawAuthorHandle,
+    bool verified,
+    const char *rawAvatarPath,
+    const char *rawTrLabel,
+    const char *rawBodyText,
+    bool isTranslation,
+    const char *rawMediaPath,
+    const char *rawSensitiveText,
+    CGFloat boxWidth,
+    CGFloat pad,
+    CGFloat maxImgH
+) {
+    if (!hasQuoted) return nil;
+    TermxPreparedQuote *q = [[TermxPreparedQuote alloc] init];
+    q.pad = pad;
+    q.boxW = boxWidth;
+    CGFloat innerW = boxWidth - pad * 2.0;
+
+    NSString *name = nsStr(rawAuthorName);
+    q.authorName = name.length > 0 ? name : @"Unknown";
+    q.authorHandle = nsStr(rawAuthorHandle);
+    q.verified = verified;
+    q.avatarRep = loadBitmapRep(nsStr(rawAvatarPath));
+
+    NSString *trLabel = nsStr(rawTrLabel);
+    if (trLabel.length > 0) {
+        q.trLabelAttr = makeStyledText([NSString stringWithFormat:@"✦ %@", trLabel], 12.0, NSFontWeightMedium, rgbaHex(0x7DD3FC, 0.85), 2.0, NSLineBreakByTruncatingTail);
+        q.trLabelH = 17.0;
+    }
+
+    NSString *body = nsStr(rawBodyText);
+    if (body.length > 0) {
+        NSColor *qColor = isTranslation ? rgbaHex(0xBAE6FD, 1.0) : rgbaHex(0xCBD5E1, 1.0);
+        q.bodyAttr = makeStyledText(body, 14.8, NSFontWeightRegular, qColor, 4.8, NSLineBreakByWordWrapping);
+        q.bodyH = measureTextHeight(q.bodyAttr, innerW);
+    }
+
+    q.sensitiveText = nsStr(rawSensitiveText);
+    if (q.sensitiveText.length > 0) {
+        q.mediaH = 84.0;
+    } else {
+        q.mediaRep = loadBitmapRep(nsStr(rawMediaPath));
+        if (q.mediaRep) {
+            q.mediaSz = computeSingleImageFitSize(q.mediaRep, innerW, maxImgH);
+            q.mediaH = q.mediaSz.height;
+        }
+    }
+
+    CGFloat h = pad + 20.0;
+    if (q.trLabelH > 0) h += 6.0 + q.trLabelH;
+    if (q.bodyH > 0) h += 6.0 + q.bodyH;
+    if (q.mediaH > 0) h += 10.0 + q.mediaH;
+    h += pad;
+    q.boxH = h;
+    return q;
+}
+
+static void drawPreparedQuoteBox(TermxPreparedQuote *q, CGFloat x, CGFloat topY, CGFloat totalH) {
+    if (!q || q.boxH <= 0.0) return;
+    NSRect qRect = flipRect(x, topY, q.boxW, q.boxH, totalH);
+    NSBezierPath *qPath = [NSBezierPath bezierPathWithRoundedRect:qRect xRadius:13.0 yRadius:13.0];
+    [rgbaHex(0x1D283D, 1.0) setFill];
+    [qPath fill];
+    qPath.lineWidth = 1.0;
+    [rgbaHex(0x314363, 1.0) setStroke];
+    [qPath stroke];
+
+    CGFloat innerW = q.boxW - q.pad * 2.0;
+    CGFloat qX = x + q.pad;
+    CGFloat qY = topY + q.pad;
+
+    CGFloat qTextX = qX;
+    if (q.avatarRep) {
+        drawCircularAvatar(q.avatarRep, flipRect(qX, qY, 20.0, 20.0, totalH));
+        qTextX += 26.0;
+    }
+
+    NSAttributedString *qNameAttr = makeStyledText(q.authorName, 14.5, NSFontWeightSemibold, rgbaHex(0xF1F5F9, 1.0), 0.0, NSLineBreakByTruncatingTail);
+    NSSize qNameSz = [qNameAttr size];
+    CGFloat qNameW = MIN(ceil(qNameSz.width) + 2.0, innerW * 0.58);
+    [qNameAttr drawWithRect:flipRect(qTextX, qY, qNameW, 20.0, totalH)
+                    options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+
+    CGFloat qHandleX = qTextX + qNameW + 4.0;
+    if (q.verified) {
+        drawVerifiedBadge(qHandleX, qY + 2.5, 14.0, totalH);
+        qHandleX += 18.0;
+    } else {
+        qHandleX += 2.0;
+    }
+
+    if (q.authorHandle.length > 0 && qHandleX < qX + innerW - 20.0) {
+        NSAttributedString *qHandleAttr = makeStyledText([NSString stringWithFormat:@"@%@", q.authorHandle], 13.5, NSFontWeightRegular, rgbaHex(0x8A99B2, 1.0), 0.0, NSLineBreakByTruncatingTail);
+        [qHandleAttr drawWithRect:flipRect(qHandleX, qY + 0.5, qX + innerW - qHandleX, 19.0, totalH)
+                          options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+    }
+    qY += 20.0;
+
+    if (q.trLabelAttr && q.trLabelH > 0) {
+        qY += 6.0;
+        [q.trLabelAttr drawWithRect:flipRect(qX, qY, innerW, q.trLabelH, totalH)
+                            options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+        qY += q.trLabelH;
+    }
+
+    if (q.bodyAttr && q.bodyH > 0) {
+        qY += 6.0;
+        [q.bodyAttr drawWithRect:flipRect(qX, qY, innerW, q.bodyH, totalH)
+                         options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+        qY += q.bodyH;
+    }
+
+    if (q.sensitiveText.length > 0 && q.mediaH > 0) {
+        qY += 10.0;
+        drawSensitiveWarningPanel(q.sensitiveText, qX, qY, innerW, q.mediaH, totalH);
+    } else if (q.mediaRep && q.mediaH > 0) {
+        qY += 10.0;
+        CGFloat qImgX = qX + round((innerW - q.mediaSz.width) * 0.5);
+        drawImageRounded(q.mediaRep, flipRect(qImgX, qY, q.mediaSz.width, q.mediaSz.height, totalH), 9.0, false);
+    }
+}
+
+@interface TermxPreparedAncestor : NSObject
+@property (nonatomic, copy) NSString *authorName;
+@property (nonatomic, copy) NSString *subtitleText;
+@property (nonatomic, assign) bool authorVerified;
+@property (nonatomic, strong) NSBitmapImageRep *avatarRep;
+@property (nonatomic, strong) NSAttributedString *trLabelAttr;
+@property (nonatomic, assign) CGFloat trLabelH;
+@property (nonatomic, strong) NSAttributedString *bodyAttr;
+@property (nonatomic, assign) CGFloat bodyH;
+@property (nonatomic, copy) NSString *sensitiveText;
+@property (nonatomic, strong) NSArray<NSBitmapImageRep *> *mediaReps;
+@property (nonatomic, assign) CGFloat mediaH;
+@property (nonatomic, strong) TermxPreparedQuote *quote;
+@property (nonatomic, strong) NSAttributedString *metaAttr;
+@property (nonatomic, assign) CGFloat metaH;
+@property (nonatomic, assign) size_t omittedAfterCount;
+@property (nonatomic, assign) CGFloat contentStackH;
+@property (nonatomic, assign) CGFloat totalAdvanceH;
+@end
+
+@implementation TermxPreparedAncestor
+@end
 
 bool termx_macos_copy_png_bytes(const uint8_t *png_ptr, size_t png_len) {
     if (!png_ptr || png_len == 0) return false;
@@ -398,6 +634,109 @@ uint8_t *termx_macos_render_tweet_card_png(
         const CGFloat cardW = logicalW - outerPad * 2.0; // 632
         const CGFloat innerPad = 28.0;
         const CGFloat contentW = cardW - innerPad * 2.0; // 576
+        const CGFloat spineOffsetX = 56.0;
+        const CGFloat ancBodyW = contentW - spineOffsetX; // 520
+
+        // 0. Prepare optional ancestor context tweets
+        NSMutableArray<TermxPreparedAncestor *> *preparedAncestors = [NSMutableArray array];
+        size_t rawAncCount = (spec->ancestors && spec->ancestor_count > 0) ? spec->ancestor_count : 0;
+        if (rawAncCount > 4) rawAncCount = 4;
+
+        for (size_t i = 0; i < rawAncCount; i++) {
+            const TermxContextTweetSpec *ancSpec = &spec->ancestors[i];
+            TermxPreparedAncestor *anc = [[TermxPreparedAncestor alloc] init];
+            NSString *aName = nsStr(ancSpec->author_name);
+            anc.authorName = aName.length > 0 ? aName : @"Unknown";
+            anc.authorVerified = ancSpec->author_verified;
+            anc.avatarRep = loadBitmapRep(nsStr(ancSpec->author_avatar_path));
+            anc.omittedAfterCount = ancSpec->omitted_after_count;
+
+            NSString *aHandle = nsStr(ancSpec->author_handle);
+            NSString *aReplyTo = nsStr(ancSpec->reply_to);
+            NSMutableArray<NSString *> *subParts = [NSMutableArray array];
+            if (aHandle.length > 0) {
+                [subParts addObject:[NSString stringWithFormat:@"@%@", aHandle]];
+            }
+            if (i > 0 && aReplyTo.length > 0) {
+                [subParts addObject:[NSString stringWithFormat:@"回复 @%@", aReplyTo]];
+            }
+            anc.subtitleText = [subParts componentsJoinedByString:@"  ·  "];
+
+            NSString *aTrLabel = nsStr(ancSpec->translation_label);
+            if (aTrLabel.length > 0) {
+                anc.trLabelAttr = makeStyledText([NSString stringWithFormat:@"✦ %@", aTrLabel], 12.5, NSFontWeightMedium, rgbaHex(0x7DD3FC, 0.85), 2.0, NSLineBreakByTruncatingTail);
+                anc.trLabelH = 18.0;
+            }
+
+            NSString *aBody = nsStr(ancSpec->body_text);
+            if (aBody.length > 0) {
+                NSColor *aBodyColor = ancSpec->is_translation ? rgbaHex(0xBAE6FD, 1.0) : rgbaHex(0xE2E8F0, 1.0);
+                anc.bodyAttr = makeStyledText(aBody, 16.0, NSFontWeightRegular, aBodyColor, 5.5, NSLineBreakByWordWrapping);
+                anc.bodyH = measureTextHeight(anc.bodyAttr, ancBodyW);
+            }
+
+            anc.sensitiveText = nsStr(ancSpec->sensitive_warning_text);
+            NSMutableArray<NSBitmapImageRep *> *aReps = [NSMutableArray array];
+            size_t aMaxMedia = ancSpec->media_count > 4 ? 4 : ancSpec->media_count;
+            for (size_t m = 0; m < aMaxMedia; m++) {
+                NSBitmapImageRep *r = loadBitmapRep(nsStr(ancSpec->media_paths[m]));
+                if (r) [aReps addObject:r];
+            }
+            anc.mediaReps = aReps;
+
+            if (anc.sensitiveText.length > 0) {
+                anc.mediaH = 90.0;
+            } else if (aReps.count == 1) {
+                NSSize fitSz = computeSingleImageFitSize(aReps[0], ancBodyW, 680.0);
+                anc.mediaH = fitSz.height;
+            } else if (aReps.count == 2) {
+                anc.mediaH = 216.0;
+            } else if (aReps.count == 3) {
+                anc.mediaH = 256.0;
+            } else if (aReps.count >= 4) {
+                anc.mediaH = 296.0;
+            }
+
+            anc.quote = prepareQuotedBox(
+                ancSpec->has_quoted,
+                ancSpec->quoted_author_name,
+                ancSpec->quoted_author_handle,
+                ancSpec->quoted_verified,
+                ancSpec->quoted_avatar_path,
+                ancSpec->quoted_translation_label,
+                ancSpec->quoted_body_text,
+                ancSpec->quoted_is_translation,
+                ancSpec->quoted_media_path,
+                ancSpec->quoted_sensitive_warning_text,
+                ancBodyW,
+                14.0,
+                540.0
+            );
+
+            NSString *aMeta = nsStr(ancSpec->meta_line);
+            if (aMeta.length > 0) {
+                anc.metaAttr = makeStyledText(aMeta, 12.5, NSFontWeightRegular, rgbaHex(0x64748B, 1.0), 2.5, NSLineBreakByWordWrapping);
+                anc.metaH = measureTextHeight(anc.metaAttr, ancBodyW);
+            }
+
+            CGFloat stackH = 45.0; // header block aligned with 44pt circular avatar
+            if (anc.trLabelH > 0) stackH += 8.0 + anc.trLabelH;
+            if (anc.bodyH > 0) stackH += (anc.trLabelH > 0 ? 5.0 : 8.0) + anc.bodyH;
+            if (anc.mediaH > 0) stackH += 10.0 + anc.mediaH;
+            if (anc.quote && anc.quote.boxH > 0) stackH += 10.0 + anc.quote.boxH;
+            if (anc.metaH > 0) stackH += 10.0 + anc.metaH;
+            stackH = MAX(stackH, 54.0);
+            anc.contentStackH = stackH;
+
+            CGFloat advanceH = stackH + 20.0;
+            if (anc.omittedAfterCount > 0) {
+                advanceH += 30.0;
+            }
+            anc.totalAdvanceH = advanceH;
+            [preparedAncestors addObject:anc];
+        }
+
+        const bool hasAncestors = preparedAncestors.count > 0;
 
         NSString *repostedBy = nsStr(spec->reposted_by);
         NSString *replyTo = nsStr(spec->reply_to);
@@ -421,11 +760,12 @@ uint8_t *termx_macos_render_tweet_card_png(
             if (r) [mainReps addObject:r];
         }
 
-        // Styled attributed blocks
-        NSAttributedString *repostAttr = repostedBy.length > 0
+        // Top banners are only drawn above the header when there are NO ancestor spine lines above;
+        // when `hasAncestors` is true, reply/repost badges join the handle subtitle so the left avatar spine connects cleanly.
+        NSAttributedString *repostAttr = (!hasAncestors && repostedBy.length > 0)
             ? makeStyledText([NSString stringWithFormat:@"↻ %@ 转推", repostedBy], 13.0, NSFontWeightMedium, rgbaHex(0x8A99B2, 1.0), 2.0, NSLineBreakByTruncatingTail)
             : nil;
-        NSAttributedString *replyAttr = replyTo.length > 0
+        NSAttributedString *replyAttr = (!hasAncestors && replyTo.length > 0)
             ? makeStyledText([NSString stringWithFormat:@"↳ 回复 @%@", replyTo], 13.0, NSFontWeightMedium, rgbaHex(0x8A99B2, 1.0), 2.0, NSLineBreakByTruncatingTail)
             : nil;
 
@@ -438,14 +778,18 @@ uint8_t *termx_macos_render_tweet_card_png(
             ? makeStyledText(bodyText, 17.0, NSFontWeightRegular, bodyColor, 6.5, NSLineBreakByWordWrapping)
             : nil;
 
-        // Measure main heights
+        // Measure total card height
         CGFloat cursorY = innerPad;
+        for (TermxPreparedAncestor *anc in preparedAncestors) {
+            cursorY += anc.totalAdvanceH;
+        }
+
         CGFloat repostH = repostAttr ? 18.0 : 0.0;
         if (repostH > 0) cursorY += repostH + 6.0;
         CGFloat replyH = replyAttr ? 18.0 : 0.0;
         if (replyH > 0) cursorY += replyH + 6.0;
 
-        // Author header block
+        // Focal author header block
         const CGFloat headerH = 46.0;
         cursorY += headerH + 14.0;
 
@@ -470,48 +814,23 @@ uint8_t *termx_macos_render_tweet_card_png(
         }
         if (mainMediaH > 0) cursorY += mainMediaH + 14.0;
 
-        // Optional quoted tweet block measurement
-        const CGFloat qPad = 16.0;
-        const CGFloat qInnerW = contentW - qPad * 2.0;
-        NSAttributedString *qTrLabelAttr = nil;
-        NSAttributedString *qBodyAttr = nil;
-        NSBitmapImageRep *qMediaRep = nil;
-        NSString *qSensitiveText = @"";
-        CGFloat qTrLabelH = 0.0;
-        CGFloat qBodyH = 0.0;
-        NSSize qMediaSz = NSZeroSize;
-        CGFloat qMediaH = 0.0;
-        CGFloat quoteBoxH = 0.0;
-
-        if (spec->has_quoted) {
-            NSString *qTrLabel = nsStr(spec->quoted_translation_label);
-            NSString *qBody = nsStr(spec->quoted_body_text);
-            if (qTrLabel.length > 0) {
-                qTrLabelAttr = makeStyledText([NSString stringWithFormat:@"✦ %@", qTrLabel], 12.0, NSFontWeightMedium, rgbaHex(0x7DD3FC, 0.85), 2.0, NSLineBreakByTruncatingTail);
-                qTrLabelH = 17.0;
-            }
-            if (qBody.length > 0) {
-                NSColor *qColor = spec->quoted_is_translation ? rgbaHex(0xBAE6FD, 1.0) : rgbaHex(0xCBD5E1, 1.0);
-                qBodyAttr = makeStyledText(qBody, 15.0, NSFontWeightRegular, qColor, 5.0, NSLineBreakByWordWrapping);
-                qBodyH = measureTextHeight(qBodyAttr, qInnerW);
-            }
-            qSensitiveText = nsStr(spec->quoted_sensitive_warning_text);
-            if (qSensitiveText.length > 0) {
-                qMediaH = 84.0;
-            } else {
-                qMediaRep = loadBitmapRep(nsStr(spec->quoted_media_path));
-                if (qMediaRep) {
-                    qMediaSz = computeSingleImageFitSize(qMediaRep, qInnerW, 680.0);
-                    qMediaH = qMediaSz.height;
-                }
-            }
-
-            quoteBoxH = qPad + 20.0; // quoted author row
-            if (qTrLabelH > 0) quoteBoxH += 6.0 + qTrLabelH;
-            if (qBodyH > 0) quoteBoxH += 6.0 + qBodyH;
-            if (qMediaH > 0) quoteBoxH += 10.0 + qMediaH;
-            quoteBoxH += qPad;
-            cursorY += quoteBoxH + 14.0;
+        TermxPreparedQuote *focalQuote = prepareQuotedBox(
+            spec->has_quoted,
+            spec->quoted_author_name,
+            spec->quoted_author_handle,
+            spec->quoted_verified,
+            spec->quoted_avatar_path,
+            spec->quoted_translation_label,
+            spec->quoted_body_text,
+            spec->quoted_is_translation,
+            spec->quoted_media_path,
+            spec->quoted_sensitive_warning_text,
+            contentW,
+            16.0,
+            680.0
+        );
+        if (focalQuote && focalQuote.boxH > 0) {
+            cursorY += focalQuote.boxH + 14.0;
         }
 
         // Footer separator + metadata + optional QR code block
@@ -580,7 +899,106 @@ uint8_t *termx_macos_render_tweet_card_png(
 
         CGFloat drawX = outerPad + innerPad;
         CGFloat drawY = outerPad + innerPad;
+        const CGFloat spineCenterX = drawX + 22.0;
 
+        NSAttributedString *brandMark = makeStyledText(@"𝕏", 20.0, NSFontWeightBold, rgbaHex(0x526484, 1.0), 0.0, NSLineBreakByClipping);
+        NSSize brandSz = [brandMark size];
+
+        // 2b. Render Ancestor Context Chain + Connecting Thread Spine
+        for (NSUInteger idx = 0; idx < preparedAncestors.count; idx++) {
+            TermxPreparedAncestor *anc = preparedAncestors[idx];
+            CGFloat ancTopY = drawY;
+            CGFloat nextTopY = ancTopY + anc.totalAdvanceH;
+
+            // Ancestor 44pt circular avatar
+            NSRect ancAvatarRect = flipRect(drawX, ancTopY + 1.0, 44.0, 44.0, totalH);
+            drawAvatarOrFallback(anc.avatarRep, anc.authorName, ancAvatarRect, 0x3B82F6, 0x6366F1);
+
+            // Top-right X brand mark on the very first tweet of the card
+            if (idx == 0) {
+                [brandMark drawWithRect:flipRect(drawX + contentW - brandSz.width, ancTopY + 2.0, brandSz.width + 2.0, 26.0, totalH)
+                                options:NSStringDrawingUsesLineFragmentOrigin];
+            }
+
+            // Right indented column (drawX + 56.0, width 520.0)
+            CGFloat rightX = drawX + spineOffsetX;
+            CGFloat maxAncNameW = ancBodyW - (idx == 0 ? 52.0 : 22.0);
+            NSAttributedString *aNameAttr = makeStyledText(anc.authorName, 16.5, NSFontWeightBold, rgbaHex(0xF1F5F9, 1.0), 0.0, NSLineBreakByTruncatingTail);
+            NSSize aNameSz = [aNameAttr size];
+            CGFloat actualAncNameW = MIN(ceil(aNameSz.width) + 2.0, maxAncNameW);
+            [aNameAttr drawWithRect:flipRect(rightX, ancTopY + 1.0, actualAncNameW, 22.0, totalH)
+                            options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+
+            if (anc.authorVerified) {
+                drawVerifiedBadge(rightX + actualAncNameW + 4.0, ancTopY + 4.0, 15.5, totalH);
+            }
+
+            if (anc.subtitleText.length > 0) {
+                NSAttributedString *aSubAttr = makeStyledText(anc.subtitleText, 13.5, NSFontWeightRegular, rgbaHex(0x8A99B2, 1.0), 0.0, NSLineBreakByTruncatingTail);
+                [aSubAttr drawWithRect:flipRect(rightX, ancTopY + 24.5, ancBodyW, 18.5, totalH)
+                               options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+            }
+
+            CGFloat curRightY = ancTopY + 45.0;
+            if (anc.trLabelAttr && anc.trLabelH > 0) {
+                curRightY += 8.0;
+                [anc.trLabelAttr drawWithRect:flipRect(rightX, curRightY, ancBodyW, anc.trLabelH, totalH)
+                                      options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+                curRightY += anc.trLabelH;
+            }
+            if (anc.bodyAttr && anc.bodyH > 0) {
+                curRightY += (anc.trLabelH > 0 ? 5.0 : 8.0);
+                [anc.bodyAttr drawWithRect:flipRect(rightX, curRightY, ancBodyW, anc.bodyH, totalH)
+                                   options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+                curRightY += anc.bodyH;
+            }
+            if (anc.mediaH > 0) {
+                curRightY += 10.0;
+                if (anc.sensitiveText.length > 0) {
+                    drawSensitiveWarningPanel(anc.sensitiveText, rightX, curRightY, ancBodyW, anc.mediaH, totalH);
+                } else {
+                    drawMediaGrid(anc.mediaReps, rightX, curRightY, ancBodyW, anc.mediaH, totalH, true);
+                }
+                curRightY += anc.mediaH;
+            }
+            if (anc.quote && anc.quote.boxH > 0) {
+                curRightY += 10.0;
+                drawPreparedQuoteBox(anc.quote, rightX, curRightY, totalH);
+                curRightY += anc.quote.boxH;
+            }
+            if (anc.metaAttr && anc.metaH > 0) {
+                curRightY += 10.0;
+                [anc.metaAttr drawWithRect:flipRect(rightX, curRightY, ancBodyW, anc.metaH, totalH)
+                                   options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+            }
+
+            // Left vertical conversation connector line down to the next avatar
+            CGFloat spineStart = ancTopY + 45.0 + 6.0;
+            CGFloat spineEnd = nextTopY + 1.0 - 6.0;
+            if (anc.omittedAfterCount > 0) {
+                CGFloat bandTop = nextTopY - 38.0;
+                CGFloat bandBottom = nextTopY - 12.0;
+                drawThreadSpineLine(spineCenterX, spineStart, bandTop - 3.0, totalH);
+                for (int dotIdx = 0; dotIdx < 3; dotIdx++) {
+                    CGFloat dotTopY = bandTop + 3.0 + dotIdx * 7.5;
+                    NSRect dotRect = flipRect(spineCenterX - 1.8, dotTopY, 3.6, 3.6, totalH);
+                    NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:dotRect];
+                    [rgbaHex(0x526B94, 0.95) setFill];
+                    [dot fill];
+                }
+                NSString *omitText = [NSString stringWithFormat:@"省略中间 %zu 条对话", anc.omittedAfterCount];
+                NSAttributedString *omitAttr = makeStyledText(omitText, 12.5, NSFontWeightMedium, rgbaHex(0x7C90B0, 0.92), 0.0, NSLineBreakByTruncatingTail);
+                [omitAttr drawWithRect:flipRect(rightX, bandTop + 4.0, ancBodyW, 18.0, totalH)
+                               options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+                drawThreadSpineLine(spineCenterX, bandBottom + 3.0, spineEnd, totalH);
+            } else {
+                drawThreadSpineLine(spineCenterX, spineStart, spineEnd, totalH);
+            }
+
+            drawY = nextTopY;
+        }
+
+        // 3. Focal Tweet Header & Content
         if (repostAttr) {
             [repostAttr drawWithRect:flipRect(drawX, drawY, contentW, repostH, totalH)
                              options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
@@ -592,33 +1010,12 @@ uint8_t *termx_macos_render_tweet_card_png(
             drawY += replyH + 6.0;
         }
 
-        // 3. Author Avatar Circle (real avatar if available, else initial gradient)
         NSRect avatarRect = flipRect(drawX, drawY + 1.0, 44.0, 44.0, totalH);
         NSBitmapImageRep *authorAvatarRep = loadBitmapRep(nsStr(spec->author_avatar_path));
-        if (authorAvatarRep) {
-            drawCircularAvatar(authorAvatarRep, avatarRect);
-        } else {
-            NSBezierPath *avatarCircle = [NSBezierPath bezierPathWithOvalInRect:avatarRect];
-            NSGradient *avatarGrad = [[NSGradient alloc] initWithStartingColor:rgbaHex(0x2563EB, 1.0)
-                                                                   endingColor:rgbaHex(0x0EA5E9, 1.0)];
-            [avatarGrad drawInBezierPath:avatarCircle angle:-45.0];
+        drawAvatarOrFallback(authorAvatarRep, authorName, avatarRect, 0x2563EB, 0x0EA5E9);
 
-            NSRange firstCluster = [authorName rangeOfComposedCharacterSequenceAtIndex:0];
-            NSString *initial = [[authorName substringWithRange:firstCluster] uppercaseString];
-            NSAttributedString *initAttr = makeStyledText(initial, 19.0, NSFontWeightBold, [NSColor whiteColor], 0.0, NSLineBreakByClipping);
-            NSSize initSize = [initAttr size];
-            NSRect initRect = NSMakeRect(
-                avatarRect.origin.x + (44.0 - initSize.width) * 0.5,
-                avatarRect.origin.y + (44.0 - initSize.height) * 0.5,
-                initSize.width + 2.0,
-                initSize.height + 2.0
-            );
-            [initAttr drawInRect:initRect];
-        }
-
-        // Author Display Name + Verified Badge + Handle + X Brand Mark
-        CGFloat nameX = drawX + 56.0;
-        CGFloat maxNameW = contentW - 56.0 - 52.0;
+        CGFloat nameX = drawX + spineOffsetX;
+        CGFloat maxNameW = contentW - spineOffsetX - (hasAncestors ? 22.0 : 52.0);
         NSAttributedString *nameAttr = makeStyledText(authorName, 17.5, NSFontWeightBold, rgbaHex(0xF8FAFC, 1.0), 0.0, NSLineBreakByTruncatingTail);
         NSSize nameSize = [nameAttr size];
         CGFloat actualNameW = MIN(ceil(nameSize.width) + 2.0, maxNameW);
@@ -629,21 +1026,29 @@ uint8_t *termx_macos_render_tweet_card_png(
             drawVerifiedBadge(nameX + actualNameW + 4.0, drawY + 4.5, 16.0, totalH);
         }
 
-        NSString *handleDisplay = authorHandle.length > 0
-            ? [NSString stringWithFormat:@"@%@", authorHandle]
-            : @"";
+        NSMutableArray<NSString *> *focalSubParts = [NSMutableArray array];
+        if (authorHandle.length > 0) {
+            [focalSubParts addObject:[NSString stringWithFormat:@"@%@", authorHandle]];
+        }
+        if (hasAncestors && replyTo.length > 0) {
+            [focalSubParts addObject:[NSString stringWithFormat:@"回复 @%@", replyTo]];
+        }
+        if (hasAncestors && repostedBy.length > 0) {
+            [focalSubParts addObject:[NSString stringWithFormat:@"↻ %@ 转推", repostedBy]];
+        }
+        NSString *handleDisplay = [focalSubParts componentsJoinedByString:@"  ·  "];
         NSAttributedString *handleAttr = makeStyledText(handleDisplay, 14.0, NSFontWeightRegular, rgbaHex(0x8A99B2, 1.0), 0.0, NSLineBreakByTruncatingTail);
-        [handleAttr drawWithRect:flipRect(nameX, drawY + 25.0, maxNameW, 19.0, totalH)
+        [handleAttr drawWithRect:flipRect(nameX, drawY + 25.0, contentW - spineOffsetX, 19.0, totalH)
                          options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
 
-        NSAttributedString *brandMark = makeStyledText(@"𝕏", 20.0, NSFontWeightBold, rgbaHex(0x526484, 1.0), 0.0, NSLineBreakByClipping);
-        NSSize brandSz = [brandMark size];
-        [brandMark drawWithRect:flipRect(drawX + contentW - brandSz.width, drawY + 2.0, brandSz.width + 2.0, 26.0, totalH)
-                        options:NSStringDrawingUsesLineFragmentOrigin];
+        if (!hasAncestors) {
+            [brandMark drawWithRect:flipRect(drawX + contentW - brandSz.width, drawY + 2.0, brandSz.width + 2.0, 26.0, totalH)
+                            options:NSStringDrawingUsesLineFragmentOrigin];
+        }
 
         drawY += headerH + 14.0;
 
-        // 4. Translation Label + Main Body
+        // 4. Focal Translation Label + Main Body (Full 576pt width for visual emphasis)
         if (trLabelAttr) {
             [trLabelAttr drawWithRect:flipRect(drawX, drawY, contentW, trLabelH, totalH)
                               options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
@@ -656,85 +1061,20 @@ uint8_t *termx_macos_render_tweet_card_png(
             drawY += bodyH + 14.0;
         }
 
-        // 5. Main Media Grid or Sensitive Warning Panel
+        // 5. Focal Media Grid or Sensitive Warning Panel
         if (mainMediaH > 0) {
             if (mainSensitiveText.length > 0) {
                 drawSensitiveWarningPanel(mainSensitiveText, drawX, drawY, contentW, mainMediaH, totalH);
             } else {
-                drawMediaGrid(mainReps, drawX, drawY, contentW, mainMediaH, totalH);
+                drawMediaGrid(mainReps, drawX, drawY, contentW, mainMediaH, totalH, false);
             }
             drawY += mainMediaH + 14.0;
         }
 
         // 6. Nested Quoted Tweet Card
-        if (spec->has_quoted && quoteBoxH > 0) {
-            NSRect qRect = flipRect(drawX, drawY, contentW, quoteBoxH, totalH);
-            NSBezierPath *qPath = [NSBezierPath bezierPathWithRoundedRect:qRect xRadius:13.0 yRadius:13.0];
-            [rgbaHex(0x1D283D, 1.0) setFill];
-            [qPath fill];
-            qPath.lineWidth = 1.0;
-            [rgbaHex(0x314363, 1.0) setStroke];
-            [qPath stroke];
-
-            CGFloat qX = drawX + qPad;
-            CGFloat qY = drawY + qPad;
-
-            NSString *qName = nsStr(spec->quoted_author_name);
-            if (qName.length == 0) qName = @"Unknown";
-            NSString *qHandle = nsStr(spec->quoted_author_handle);
-            NSBitmapImageRep *qAvatarRep = loadBitmapRep(nsStr(spec->quoted_avatar_path));
-
-            CGFloat qTextX = qX;
-            if (qAvatarRep) {
-                drawCircularAvatar(qAvatarRep, flipRect(qX, qY, 20.0, 20.0, totalH));
-                qTextX += 26.0;
-            }
-
-            NSAttributedString *qNameAttr = makeStyledText(qName, 14.5, NSFontWeightSemibold, rgbaHex(0xF1F5F9, 1.0), 0.0, NSLineBreakByTruncatingTail);
-            NSSize qNameSz = [qNameAttr size];
-            CGFloat qNameW = MIN(ceil(qNameSz.width) + 2.0, qInnerW * 0.58);
-            [qNameAttr drawWithRect:flipRect(qTextX, qY, qNameW, 20.0, totalH)
-                            options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
-
-            CGFloat qHandleX = qTextX + qNameW + 4.0;
-            if (spec->quoted_verified) {
-                drawVerifiedBadge(qHandleX, qY + 2.5, 14.0, totalH);
-                qHandleX += 18.0;
-            } else {
-                qHandleX += 2.0;
-            }
-
-            if (qHandle.length > 0 && qHandleX < qX + qInnerW - 20.0) {
-                NSAttributedString *qHandleAttr = makeStyledText([NSString stringWithFormat:@"@%@", qHandle], 13.5, NSFontWeightRegular, rgbaHex(0x8A99B2, 1.0), 0.0, NSLineBreakByTruncatingTail);
-                [qHandleAttr drawWithRect:flipRect(qHandleX, qY + 0.5, qX + qInnerW - qHandleX, 19.0, totalH)
-                                  options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
-            }
-            qY += 20.0;
-
-            if (qTrLabelAttr && qTrLabelH > 0) {
-                qY += 6.0;
-                [qTrLabelAttr drawWithRect:flipRect(qX, qY, qInnerW, qTrLabelH, totalH)
-                                   options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
-                qY += qTrLabelH;
-            }
-
-            if (qBodyAttr && qBodyH > 0) {
-                qY += 6.0;
-                [qBodyAttr drawWithRect:flipRect(qX, qY, qInnerW, qBodyH, totalH)
-                                options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
-                qY += qBodyH;
-            }
-
-            if (qSensitiveText.length > 0 && qMediaH > 0) {
-                qY += 10.0;
-                drawSensitiveWarningPanel(qSensitiveText, qX, qY, qInnerW, qMediaH, totalH);
-            } else if (qMediaRep && qMediaH > 0) {
-                qY += 10.0;
-                CGFloat qImgX = qX + round((qInnerW - qMediaSz.width) * 0.5);
-                drawImageRounded(qMediaRep, flipRect(qImgX, qY, qMediaSz.width, qMediaSz.height, totalH), 9.0, false);
-            }
-
-            drawY += quoteBoxH + 14.0;
+        if (focalQuote && focalQuote.boxH > 0) {
+            drawPreparedQuoteBox(focalQuote, drawX, drawY, totalH);
+            drawY += focalQuote.boxH + 14.0;
         }
 
         // 7. Footer Divider & Timestamp / Stats / QR Code

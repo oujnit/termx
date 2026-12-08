@@ -131,7 +131,7 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("quoted", "在右侧分栏展开选中推文内部的被引用原帖"),
     ("video", "调用本机 IINA 播放器直接播放推文高清视频"),
     ("img", "复制当前推文的高清配图原图到系统剪贴板"),
-    ("shot", "生成当前推文 2x Retina 高清卡片截图并复制到剪贴板"),
+    ("shot", "生成当前推文或回复连同上文原帖的 2x Retina 卡片截图并复制到剪贴板"),
     ("link", "复制当前选中帖子的 https://x.com/... 链接"),
     ("copy", "复制当前选中帖子的纯文本正文"),
     ("open", "在系统浏览器打开当前选中推文"),
@@ -207,6 +207,8 @@ pub struct AppState {
     spinner_step: usize,
     pending_copy_image_url: Option<String>,
     pending_card_tweet_id: Option<String>,
+    known_context_tweets: HashMap<String, Tweet>,
+    tweet_ancestors: HashMap<String, Vec<String>>,
 }
 
 impl AppState {
@@ -300,6 +302,8 @@ impl AppState {
             spinner_step: 0,
             pending_copy_image_url: None,
             pending_card_tweet_id: None,
+            known_context_tweets: HashMap::new(),
+            tweet_ancestors: HashMap::new(),
         }
     }
 
@@ -606,6 +610,9 @@ impl AppState {
                 self.hydrating_tweets.remove(&focal_id);
                 self.hydrated_tweets.insert(focal_id.clone());
                 self.absorb_full_tweets_everywhere(&tweets);
+                if !append {
+                    self.record_thread_ancestors(&focal_id, &tweets);
+                }
                 if let Some(thread) = self
                     .thread_stack
                     .iter_mut()
@@ -629,12 +636,16 @@ impl AppState {
                         }
                     }
                 }
+                if self.pending_card_tweet_id.is_some() {
+                    out.extend(self.try_complete_pending_card());
+                }
             }
             WorkerEvent::TweetHydrated { focal_id, tweets } => {
                 self.hydrating_tweets.remove(&focal_id);
                 self.hydrated_tweets.insert(focal_id.clone());
                 self.absorb_full_tweets_everywhere(&tweets);
-                if self.pending_card_tweet_id.as_deref() == Some(focal_id.as_str()) {
+                self.record_thread_ancestors(&focal_id, &tweets);
+                if self.pending_card_tweet_id.is_some() {
                     out.extend(self.try_complete_pending_card());
                 } else {
                     self.set_status("已展开完整帖子全文 · 再按 z 可收起");
@@ -828,6 +839,10 @@ impl AppState {
                 }
                 self.hydrating_tweets.clear();
                 self.set_status(err);
+                if let Some(pending_id) = self.pending_card_tweet_id.clone() {
+                    self.hydrated_tweets.insert(pending_id);
+                    out.extend(self.try_complete_pending_card());
+                }
             }
         }
         out
@@ -857,6 +872,9 @@ impl AppState {
                     f(tw);
                 }
             }
+        }
+        if let Some(tw) = self.known_context_tweets.get_mut(tweet_id) {
+            f(tw);
         }
     }
 
@@ -900,6 +918,9 @@ impl AppState {
                 upgrade_one(tw);
             }
         }
+        for tw in self.known_context_tweets.values_mut() {
+            upgrade_one(tw);
+        }
         for id in grew_ids {
             self.requested_translations.remove(&id);
         }
@@ -932,6 +953,9 @@ impl AppState {
             for tw in results {
                 assign(tw);
             }
+        }
+        for tw in self.known_context_tweets.values_mut() {
+            assign(tw);
         }
     }
 
@@ -3032,17 +3056,182 @@ impl AppState {
                 return Some(tw.clone());
             }
         }
+        if let Some(tw) = self.known_context_tweets.get(tweet_id) {
+            return Some(tw.clone());
+        }
         None
+    }
+
+    fn record_thread_ancestors(&mut self, focal_id: &str, tweets: &[Tweet]) {
+        for tw in tweets {
+            self.known_context_tweets
+                .entry(tw.id.clone())
+                .and_modify(|existing| {
+                    existing.upgrade_from_fuller(tw);
+                    if existing.translation.is_none() && tw.translation.is_some() {
+                        existing.translation.clone_from(&tw.translation);
+                        existing.translation_source.clone_from(&tw.translation_source);
+                    }
+                })
+                .or_insert_with(|| tw.clone());
+        }
+        if let Some(fp) = tweets.iter().position(|t| t.id == focal_id) {
+            for idx in 1..=fp {
+                let anc_ids: Vec<String> = tweets[..idx].iter().map(|t| t.id.clone()).collect();
+                self.tweet_ancestors.insert(tweets[idx].id.clone(), anc_ids);
+            }
+            if fp == 0 {
+                self.tweet_ancestors.entry(focal_id.to_owned()).or_default();
+            }
+        }
+    }
+
+    /// Resolves the chronological ancestor chain above `tw` and returns `(ancestors, needs_remote_hydration)`.
+    fn resolve_reply_ancestors(&self, tw: &Tweet) -> (Vec<Tweet>, bool) {
+        if let Some(anc_ids) = self.tweet_ancestors.get(&tw.id) {
+            let chain: Vec<Tweet> = anc_ids
+                .iter()
+                .filter_map(|id| self.find_tweet_by_id(id))
+                .collect();
+            return (chain, false);
+        }
+
+        // Check if `tw` currently resides inside an open thread pane
+        for thread in self.thread_stack.iter().rev() {
+            let Some(pos) = thread.tweets.iter().position(|t| t.id == tw.id) else {
+                continue;
+            };
+            let focal_pos = thread.tweets.iter().position(|t| t.id == thread.focal_id);
+            match focal_pos {
+                Some(fp) if pos == fp => {
+                    if pos > 0 {
+                        return (thread.tweets[..pos].to_vec(), false);
+                    }
+                    let wait_for_load = thread.loading && tw.in_reply_to_id.is_some();
+                    return (Vec::new(), wait_for_load);
+                }
+                Some(fp) if pos < fp => {
+                    return (thread.tweets[..pos].to_vec(), false);
+                }
+                Some(fp) => {
+                    // `pos > fp`: `tw` is a reply comment below the focal post in the thread pane
+                    let mut rev_chain: Vec<Tweet> = Vec::new();
+                    let mut visited: HashSet<String> = HashSet::from([tw.id.clone()]);
+                    let mut cur_parent_id = tw.in_reply_to_id.clone();
+                    let mut complete = cur_parent_id.is_none();
+
+                    while let Some(pid) = cur_parent_id {
+                        if !visited.insert(pid.clone()) || rev_chain.len() >= 32 {
+                            complete = true;
+                            break;
+                        }
+                        if let Some(k) = thread.tweets[..=fp].iter().position(|t| t.id == pid) {
+                            let mut full_chain = thread.tweets[..=k].to_vec();
+                            rev_chain.reverse();
+                            full_chain.extend(rev_chain);
+                            return (full_chain, false);
+                        }
+                        let found = thread.tweets[..pos]
+                            .iter()
+                            .find(|t| t.id == pid)
+                            .cloned()
+                            .or_else(|| self.find_tweet_by_id(&pid));
+                        if let Some(parent_tw) = found {
+                            if let Some(cached_anc_ids) = self.tweet_ancestors.get(&parent_tw.id) {
+                                let mut full_chain: Vec<Tweet> = cached_anc_ids
+                                    .iter()
+                                    .filter_map(|id| self.find_tweet_by_id(id))
+                                    .collect();
+                                full_chain.push(parent_tw);
+                                rev_chain.reverse();
+                                full_chain.extend(rev_chain);
+                                return (full_chain, false);
+                            }
+                            cur_parent_id = parent_tw.in_reply_to_id.clone();
+                            if cur_parent_id.is_none() {
+                                complete = true;
+                            }
+                            rev_chain.push(parent_tw);
+                        } else {
+                            break;
+                        }
+                    }
+                    rev_chain.reverse();
+                    if complete {
+                        return (rev_chain, false);
+                    }
+                    if self.bridge_connected && !self.hydrated_tweets.contains(&tw.id) {
+                        return (rev_chain, true);
+                    }
+                    let mut fallback = thread.tweets[..=fp].to_vec();
+                    for item in rev_chain {
+                        if !fallback.iter().any(|x| x.id == item.id) {
+                            fallback.push(item);
+                        }
+                    }
+                    return (fallback, false);
+                }
+                None => {}
+            }
+        }
+
+        // Timeline / Likes / Mentions / Search tweet outside any matching thread pane
+        if tw.in_reply_to_id.is_none() {
+            return (Vec::new(), false);
+        }
+
+        let mut rev_chain: Vec<Tweet> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::from([tw.id.clone()]);
+        let mut cur_parent_id = tw.in_reply_to_id.clone();
+        let mut complete = false;
+
+        while let Some(pid) = cur_parent_id {
+            if !visited.insert(pid.clone()) || rev_chain.len() >= 32 {
+                complete = true;
+                break;
+            }
+            if let Some(parent_tw) = self.find_tweet_by_id(&pid) {
+                if let Some(cached_anc_ids) = self.tweet_ancestors.get(&parent_tw.id) {
+                    let mut full_chain: Vec<Tweet> = cached_anc_ids
+                        .iter()
+                        .filter_map(|id| self.find_tweet_by_id(id))
+                        .collect();
+                    full_chain.push(parent_tw);
+                    rev_chain.reverse();
+                    full_chain.extend(rev_chain);
+                    return (full_chain, false);
+                }
+                cur_parent_id = parent_tw.in_reply_to_id.clone();
+                if cur_parent_id.is_none() {
+                    complete = true;
+                }
+                rev_chain.push(parent_tw);
+            } else {
+                break;
+            }
+        }
+        rev_chain.reverse();
+        if complete {
+            (rev_chain, false)
+        } else {
+            let should_hydrate = self.bridge_connected && !self.hydrated_tweets.contains(&tw.id);
+            (rev_chain, should_hydrate)
+        }
     }
 
     fn copy_selected_tweet_card_to_clipboard(&mut self) -> Vec<BridgeCommand> {
         let Some(tw) = self.selected_tweet().cloned() else {
             return Vec::new();
         };
+        let is_reply = tw.in_reply_to_id.is_some();
         self.pending_card_tweet_id = Some(tw.id.clone());
         let cmds = self.try_complete_pending_card();
-        if !cmds.is_empty() {
-            self.set_status("正在补齐完整长文与高清配图，就绪后自动复制卡片截图…");
+        if !cmds.is_empty() || self.pending_card_tweet_id.is_some() {
+            if is_reply {
+                self.set_status("正在补齐上文原帖与高清配图，就绪后自动复制对话卡片截图…");
+            } else {
+                self.set_status("正在补齐完整长文与高清配图，就绪后自动复制卡片截图…");
+            }
         }
         cmds
     }
@@ -3073,50 +3262,78 @@ impl AppState {
             return Vec::new();
         };
 
+        let (ancestors, needs_ancestor_hydration) = self.resolve_reply_ancestors(&tw);
         let mut needed_cmds = Vec::new();
-        if tw.is_truncated
+        let mut waiting_hydration = false;
+
+        if (tw.is_truncated || needs_ancestor_hydration)
             && !self.hydrated_tweets.contains(&tw.id)
-            && !self.hydrating_tweets.contains(&tw.id)
             && self.bridge_connected
         {
-            self.hydrating_tweets.insert(tw.id.clone());
-            needed_cmds.push(BridgeCommand::HydrateTweet {
-                tweet_id: tw.id.clone(),
-            });
+            if self.hydrating_tweets.insert(tw.id.clone()) {
+                needed_cmds.push(BridgeCommand::HydrateTweet {
+                    tweet_id: tw.id.clone(),
+                });
+            }
+            waiting_hydration = true;
         } else if self.hydrating_tweets.contains(&tw.id) {
-            return Vec::new();
+            waiting_hydration = true;
         }
 
-        let reveal_main_sens = self.revealed_sensitive_media.contains(&tw.id);
-        let reveal_quote_sens = tw
-            .quoted
-            .as_ref()
-            .is_some_and(|q| self.revealed_sensitive_media.contains(&q.id));
-        let main_sens_hidden = !tw.media.is_empty() && tw.possibly_sensitive && !reveal_main_sens;
+        let (visible_ancestors, _) = crate::share_card::select_visible_ancestors(&ancestors);
+        for anc in &visible_ancestors {
+            if anc.is_truncated
+                && !self.hydrated_tweets.contains(&anc.id)
+                && self.bridge_connected
+            {
+                if self.hydrating_tweets.insert(anc.id.clone()) {
+                    needed_cmds.push(BridgeCommand::HydrateTweet {
+                        tweet_id: anc.id.clone(),
+                    });
+                }
+                waiting_hydration = true;
+            } else if self.hydrating_tweets.contains(&anc.id) {
+                waiting_hydration = true;
+            }
+        }
+
+        if waiting_hydration {
+            return needed_cmds;
+        }
 
         let mut missing_urls = Vec::new();
-        let mut push_missing = |u: &str| {
-            if !u.is_empty()
-                && !self.media_paths.contains_key(u)
-                && !self.media_failures.contains_key(u)
-                && !missing_urls.iter().any(|existing| existing == u)
-            {
-                missing_urls.push(u.to_owned());
+        let mut collect_tweet_media = |item: &Tweet| {
+            let mut push_missing = |u: &str| {
+                if !u.is_empty()
+                    && !self.media_paths.contains_key(u)
+                    && !self.media_failures.contains_key(u)
+                    && !missing_urls.iter().any(|existing| existing == u)
+                {
+                    missing_urls.push(u.to_owned());
+                }
+            };
+            push_missing(&item.author_avatar_url);
+            let reveal_sens = self.revealed_sensitive_media.contains(&item.id);
+            let sens_hidden = !item.media.is_empty() && item.possibly_sensitive && !reveal_sens;
+            if !sens_hidden {
+                for m in item.media.iter().take(4) {
+                    push_missing(&m.url);
+                }
+            }
+            if let Some(q) = &item.quoted {
+                push_missing(&q.author_avatar_url);
+                let reveal_q_sens = self.revealed_sensitive_media.contains(&q.id);
+                let q_sens_hidden = !q.media.is_empty() && q.possibly_sensitive && !reveal_q_sens;
+                if !q_sens_hidden && let Some(qm) = q.media.first() {
+                    push_missing(&qm.url);
+                }
             }
         };
-        push_missing(&tw.author_avatar_url);
-        if !main_sens_hidden {
-            for m in tw.media.iter().take(4) {
-                push_missing(&m.url);
-            }
+
+        for anc in &visible_ancestors {
+            collect_tweet_media(anc);
         }
-        if let Some(q) = &tw.quoted {
-            push_missing(&q.author_avatar_url);
-            let q_sens_hidden = !q.media.is_empty() && q.possibly_sensitive && !reveal_quote_sens;
-            if !q_sens_hidden && let Some(qm) = q.media.first() {
-                push_missing(&qm.url);
-            }
-        }
+        collect_tweet_media(&tw);
 
         if self.bridge_connected && !missing_urls.is_empty() {
             for u in missing_urls {
@@ -3129,24 +3346,25 @@ impl AppState {
         }
 
         self.pending_card_tweet_id = None;
-        let show_main_tr = !self.hidden_translations.contains(&tw.id);
-        let show_quote_tr = tw
-            .quoted
-            .as_ref()
-            .is_none_or(|q| !self.hidden_translations.contains(&q.id));
+        let has_context = !ancestors.is_empty();
 
         match crate::share_card::copy_tweet_card_to_clipboard(
             &tw,
-            show_main_tr,
-            show_quote_tr,
-            reveal_main_sens,
-            reveal_quote_sens,
+            &ancestors,
+            &self.hidden_translations,
+            &self.revealed_sensitive_media,
             &self.media_paths,
         ) {
             Ok((w, h)) => {
-                self.set_status(format!(
-                    "已复制高清推文卡片截图到剪贴板 · {w}x{h} · 可直接 Cmd-V 粘贴"
-                ));
+                if has_context {
+                    self.set_status(format!(
+                        "已复制含上文原帖的高清对话卡片截图 · {w}x{h} · 可直接 Cmd-V 粘贴"
+                    ));
+                } else {
+                    self.set_status(format!(
+                        "已复制高清推文卡片截图到剪贴板 · {w}x{h} · 可直接 Cmd-V 粘贴"
+                    ));
+                }
             }
             Err(err) => {
                 self.set_status(format!("生成推文卡片截图失败: {err}"));
@@ -3618,4 +3836,83 @@ fn launch_local_video_player(video_url: &str, author: &str, is_gif: bool) -> any
     }
 
     anyhow::bail!("未找到可用的本地播放器")
+}
+
+#[cfg(test)]
+mod reply_context_tests {
+    use super::*;
+
+    fn stub_tweet(id: &str, handle: &str, reply_to: Option<(&str, &str)>, text: &str) -> Tweet {
+        Tweet {
+            id: id.to_owned(),
+            author_name: handle.to_owned(),
+            author_handle: handle.to_owned(),
+            in_reply_to_id: reply_to.map(|(pid, _)| pid.to_owned()),
+            in_reply_to_handle: reply_to.map(|(_, ph)| ph.to_owned()),
+            text: text.to_owned(),
+            ..Tweet::default()
+        }
+    }
+
+    #[test]
+    fn resolves_ancestors_in_drilled_and_comment_thread_views() {
+        let mut app = AppState::new(UserConfig::default(), None);
+        let root = stub_tweet("100", "AGQNLZS", None, "原帖内容");
+        let reply1 = stub_tweet("200", "paK1QhNxMo5J745", Some(("100", "AGQNLZS")), "一级神回复");
+        let reply2 = stub_tweet("300", "reader_b", Some(("200", "paK1QhNxMo5J745")), "二级楼中楼");
+
+        // Case 1: Drilled into `reply1` as focal_id with `root` as ancestor context above it
+        app.thread_stack.push(ThreadView {
+            focal_id: "200".to_owned(),
+            tweets: vec![root.clone(), reply1.clone()],
+            selected: 1,
+            ..ThreadView::default()
+        });
+        let (anc_drilled, need_hyd) = app.resolve_reply_ancestors(&reply1);
+        assert!(!need_hyd);
+        assert_eq!(anc_drilled.len(), 1);
+        assert_eq!(anc_drilled[0].id, "100");
+
+        // Case 2: Viewing `root` thread pane and selecting `reply1` or nested `reply2` below it
+        app.thread_stack.clear();
+        app.thread_stack.push(ThreadView {
+            focal_id: "100".to_owned(),
+            tweets: vec![root.clone(), reply1.clone(), reply2.clone()],
+            selected: 2,
+            ..ThreadView::default()
+        });
+        let (anc_r1, need1) = app.resolve_reply_ancestors(&reply1);
+        assert!(!need1);
+        assert_eq!(anc_r1.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["100"]);
+
+        let (anc_r2, need2) = app.resolve_reply_ancestors(&reply2);
+        assert!(!need2);
+        assert_eq!(
+            anc_r2.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["100", "200"]
+        );
+    }
+
+    #[test]
+    fn hydrates_missing_parent_for_timeline_reply_before_card_render() {
+        let mut app = AppState::new(UserConfig::default(), None);
+        app.bridge_connected = true;
+        let root = stub_tweet("100", "AGQNLZS", None, "原帖正文");
+        let reply = stub_tweet("200", "paK1QhNxMo5J745", Some(("100", "AGQNLZS")), "回复正文");
+
+        app.feed_views
+            .get_mut(&FeedKind::ForYou)
+            .expect("for you feed")
+            .tweets = vec![reply.clone()];
+
+        let (_, needs_remote) = app.resolve_reply_ancestors(&reply);
+        assert!(needs_remote);
+
+        app.record_thread_ancestors("200", &[root, reply.clone()]);
+        let (anc_after, needs_after) = app.resolve_reply_ancestors(&reply);
+        assert!(!needs_after);
+        assert_eq!(anc_after.len(), 1);
+        assert_eq!(anc_after[0].id, "100");
+        assert_eq!(anc_after[0].text, "原帖正文");
+    }
 }
