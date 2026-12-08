@@ -127,6 +127,7 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("retweet", "转推或取消转推选中推文"),
     ("translate", "翻译选中推文，或输入 :translate auto 切换全局自动翻译"),
     ("expand", "在当前位置展开或收起长推文与引用推文的完整全文"),
+    ("sensitive", "显示或重新隐藏当前推文的敏感图片警告遮罩"),
     ("quoted", "在右侧分栏展开选中推文内部的被引用原帖"),
     ("video", "调用本机 IINA 播放器直接播放推文高清视频"),
     ("img", "复制当前推文的高清配图原图到系统剪贴板"),
@@ -185,6 +186,7 @@ pub struct AppState {
     pub expanded_tweets: HashSet<String>,
     pub hydrating_tweets: HashSet<String>,
     pub hydrated_tweets: HashSet<String>,
+    pub revealed_sensitive_media: HashSet<String>,
 
     pub sidebar_rect: Rect,
     pub timeline_rect: Rect,
@@ -196,6 +198,8 @@ pub struct AppState {
     pub thread_quote_hitboxes: Vec<(Rect, usize)>,
     pub timeline_expand_hitboxes: Vec<(Rect, usize)>,
     pub thread_expand_hitboxes: Vec<(Rect, usize)>,
+    pub timeline_sensitive_hitboxes: Vec<(Rect, usize)>,
+    pub thread_sensitive_hitboxes: Vec<(Rect, usize)>,
 
     count_prefix: u32,
     pending_g: Option<Instant>,
@@ -277,6 +281,7 @@ impl AppState {
             expanded_tweets: HashSet::new(),
             hydrating_tweets: HashSet::new(),
             hydrated_tweets: HashSet::new(),
+            revealed_sensitive_media: HashSet::new(),
             sidebar_rect: Rect::default(),
             timeline_rect: Rect::default(),
             thread_rect: Rect::default(),
@@ -287,6 +292,8 @@ impl AppState {
             thread_quote_hitboxes: Vec::new(),
             timeline_expand_hitboxes: Vec::new(),
             thread_expand_hitboxes: Vec::new(),
+            timeline_sensitive_hitboxes: Vec::new(),
+            thread_sensitive_hitboxes: Vec::new(),
             count_prefix: 0,
             pending_g: None,
             next_search_id: 1,
@@ -1113,6 +1120,16 @@ impl AppState {
                 if in_rect(self.thread_rect) {
                     self.set_content_focus(Focus::Thread);
                     if let Some((_, hit_idx)) = self
+                        .thread_sensitive_hitboxes
+                        .iter()
+                        .copied()
+                        .find(|(srect, _)| in_rect(*srect))
+                    {
+                        self.set_selected_index(hit_idx);
+                        self.toggle_selected_sensitive_media();
+                        return Vec::new();
+                    }
+                    if let Some((_, hit_idx)) = self
                         .thread_expand_hitboxes
                         .iter()
                         .copied()
@@ -1145,6 +1162,17 @@ impl AppState {
                 if in_rect(self.timeline_rect) {
                     if row == self.timeline_rect.y {
                         return self.refresh_timeline_feed();
+                    }
+                    if let Some((_, hit_idx)) = self
+                        .timeline_sensitive_hitboxes
+                        .iter()
+                        .copied()
+                        .find(|(srect, _)| in_rect(*srect))
+                    {
+                        self.set_content_focus(Focus::Timeline);
+                        self.set_timeline_selected(hit_idx);
+                        self.toggle_selected_sensitive_media();
+                        return Vec::new();
                     }
                     if let Some((_, hit_idx)) = self
                         .timeline_expand_hitboxes
@@ -1533,6 +1561,10 @@ impl AppState {
             }
             (_, Some('e')) => self.open_quoted_tweet_of_selected(),
             (_, Some('z')) => self.toggle_expand_selected_tweet(),
+            (_, Some('m' | 'M')) => {
+                self.toggle_selected_sensitive_media();
+                Vec::new()
+            }
             (_, Some('v')) => {
                 self.play_selected_video();
                 Vec::new()
@@ -1958,6 +1990,10 @@ impl AppState {
         }
         if cmd == "expand" {
             return self.toggle_expand_selected_tweet();
+        }
+        if cmd == "sensitive" || cmd == "nsfw" || cmd == "spoiler" {
+            self.toggle_selected_sensitive_media();
+            return Vec::new();
         }
         if let Some(rest) = cmd.strip_prefix("attach ") {
             let raw_path = rest.trim();
@@ -2867,9 +2903,12 @@ impl AppState {
     }
 
     fn open_image_preview(&mut self) {
-        let Some(tw) = self.selected_tweet() else {
+        let Some(tw) = self.selected_tweet().cloned() else {
             return;
         };
+        if let Some((owner_id, _)) = tw.effective_sensitive_media() {
+            self.revealed_sensitive_media.insert(owner_id.to_owned());
+        }
         let mut urls: Vec<String> = tw.media.iter().map(|m| m.url.clone()).collect();
         if urls.is_empty()
             && let Some(q) = &tw.quoted
@@ -3008,6 +3047,23 @@ impl AppState {
         cmds
     }
 
+    fn toggle_selected_sensitive_media(&mut self) {
+        let Some(tw) = self.selected_tweet().cloned() else {
+            return;
+        };
+        let Some((owner_id, _)) = tw.effective_sensitive_media() else {
+            self.set_status("当前推文未标记敏感媒体");
+            return;
+        };
+        let owner_owned = owner_id.to_owned();
+        if self.revealed_sensitive_media.remove(&owner_owned) {
+            self.set_status("已重新折叠隐藏敏感媒体 · 按 m 或点击可再次显示");
+        } else {
+            self.revealed_sensitive_media.insert(owner_owned);
+            self.set_status("已揭开敏感媒体警告 · 正在加载原图 · 再按 m 可隐藏");
+        }
+    }
+
     fn try_complete_pending_card(&mut self) -> Vec<BridgeCommand> {
         let Some(target_id) = self.pending_card_tweet_id.clone() else {
             return Vec::new();
@@ -3031,6 +3087,13 @@ impl AppState {
             return Vec::new();
         }
 
+        let reveal_main_sens = self.revealed_sensitive_media.contains(&tw.id);
+        let reveal_quote_sens = tw
+            .quoted
+            .as_ref()
+            .is_some_and(|q| self.revealed_sensitive_media.contains(&q.id));
+        let main_sens_hidden = !tw.media.is_empty() && tw.possibly_sensitive && !reveal_main_sens;
+
         let mut missing_urls = Vec::new();
         let mut push_missing = |u: &str| {
             if !u.is_empty()
@@ -3042,12 +3105,15 @@ impl AppState {
             }
         };
         push_missing(&tw.author_avatar_url);
-        for m in tw.media.iter().take(4) {
-            push_missing(&m.url);
+        if !main_sens_hidden {
+            for m in tw.media.iter().take(4) {
+                push_missing(&m.url);
+            }
         }
         if let Some(q) = &tw.quoted {
             push_missing(&q.author_avatar_url);
-            if let Some(qm) = q.media.first() {
+            let q_sens_hidden = !q.media.is_empty() && q.possibly_sensitive && !reveal_quote_sens;
+            if !q_sens_hidden && let Some(qm) = q.media.first() {
                 push_missing(&qm.url);
             }
         }
@@ -3073,6 +3139,8 @@ impl AppState {
             &tw,
             show_main_tr,
             show_quote_tr,
+            reveal_main_sens,
+            reveal_quote_sens,
             &self.media_paths,
         ) {
             Ok((w, h)) => {

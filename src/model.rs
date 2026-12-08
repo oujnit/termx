@@ -72,6 +72,10 @@ pub struct Tweet {
     #[serde(default)]
     pub is_truncated: bool,
     #[serde(default)]
+    pub possibly_sensitive: bool,
+    #[serde(default)]
+    pub sensitive_reason: Option<String>,
+    #[serde(default)]
     pub translation: Option<String>,
     #[serde(default)]
     pub translation_source: Option<String>,
@@ -198,8 +202,31 @@ impl Tweet {
         is_foreign_text(&self.text)
     }
 
+    #[must_use]
+    pub fn effective_sensitive_media(&self) -> Option<(&str, Option<&str>)> {
+        if !self.media.is_empty() && self.possibly_sensitive {
+            return Some((self.id.as_str(), self.sensitive_reason.as_deref()));
+        }
+        if self.media.is_empty()
+            && let Some(q) = &self.quoted
+            && !q.media.is_empty()
+            && q.possibly_sensitive
+        {
+            return Some((q.id.as_str(), q.sensitive_reason.as_deref()));
+        }
+        None
+    }
+
     pub fn upgrade_from_fuller(&mut self, incoming: &Self) -> bool {
         let mut changed = false;
+        if incoming.possibly_sensitive && !self.possibly_sensitive {
+            self.possibly_sensitive = true;
+            changed = true;
+        }
+        if self.sensitive_reason.is_none() && incoming.sensitive_reason.is_some() {
+            self.sensitive_reason = incoming.sensitive_reason.clone();
+            changed = true;
+        }
         if self.author_avatar_url.is_empty() && !incoming.author_avatar_url.is_empty() {
             self.author_avatar_url = incoming.author_avatar_url.clone();
             changed = true;
@@ -250,6 +277,12 @@ impl Tweet {
         }
         if self.liked_by_summary.is_none() && existing.liked_by_summary.is_some() {
             self.liked_by_summary = existing.liked_by_summary.clone();
+        }
+        if existing.possibly_sensitive {
+            self.possibly_sensitive = true;
+        }
+        if self.sensitive_reason.is_none() && existing.sensitive_reason.is_some() {
+            self.sensitive_reason = existing.sensitive_reason.clone();
         }
         if !existing.is_truncated && existing.text.chars().count() > self.text.chars().count() {
             self.text = existing.text.clone();

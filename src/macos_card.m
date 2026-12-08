@@ -19,6 +19,7 @@ typedef struct {
     bool is_translation;
     const char *media_paths[4];
     size_t media_count;
+    const char *sensitive_warning_text;
     bool has_quoted;
     const char *quoted_author_name;
     const char *quoted_author_handle;
@@ -28,6 +29,7 @@ typedef struct {
     const char *quoted_body_text;
     bool quoted_is_translation;
     const char *quoted_media_path;
+    const char *quoted_sensitive_warning_text;
     const char *timestamp_text;
     const char *stats_text;
     const char *footer_source;
@@ -273,6 +275,33 @@ static void drawVerifiedBadge(CGFloat x, CGFloat topY, CGFloat size, CGFloat tot
     [check stroke];
 }
 
+static void drawSensitiveWarningPanel(
+    NSString *reasonText,
+    CGFloat x,
+    CGFloat topY,
+    CGFloat width,
+    CGFloat height,
+    CGFloat totalH
+) {
+    NSRect panelRect = flipRect(x, topY, width, height, totalH);
+    NSBezierPath *panelPath = [NSBezierPath bezierPathWithRoundedRect:panelRect xRadius:11.0 yRadius:11.0];
+    [rgbaHex(0x1E2738, 1.0) setFill];
+    [panelPath fill];
+    panelPath.lineWidth = 1.0;
+    [rgbaHex(0xF59E0B, 0.45) setStroke];
+    [panelPath stroke];
+
+    NSAttributedString *titleAttr = makeStyledText(@"内容警告", 14.5, NSFontWeightBold, rgbaHex(0xFBBF24, 1.0), 2.0, NSLineBreakByTruncatingTail);
+    NSAttributedString *descAttr = makeStyledText(reasonText, 13.5, NSFontWeightRegular, rgbaHex(0xCBD5E1, 1.0), 2.0, NSLineBreakByTruncatingTail);
+    CGFloat innerX = x + 20.0;
+    CGFloat innerW = width - 40.0;
+    CGFloat startY = topY + round((height - 42.0) * 0.5);
+    [titleAttr drawWithRect:flipRect(innerX, startY, innerW, 20.0, totalH)
+                    options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+    [descAttr drawWithRect:flipRect(innerX, startY + 22.0, innerW, 20.0, totalH)
+                   options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+}
+
 static void drawMediaGrid(
     NSArray<NSBitmapImageRep *> *reps,
     CGFloat x,
@@ -377,6 +406,7 @@ uint8_t *termx_macos_render_tweet_card_png(
         NSString *authorHandle = nsStr(spec->author_handle);
         NSString *trLabel = nsStr(spec->translation_label);
         NSString *bodyText = nsStr(spec->body_text);
+        NSString *mainSensitiveText = nsStr(spec->sensitive_warning_text);
         NSString *timestampText = nsStr(spec->timestamp_text);
         NSString *statsText = nsStr(spec->stats_text);
         NSString *footerSource = nsStr(spec->footer_source);
@@ -426,7 +456,9 @@ uint8_t *termx_macos_render_tweet_card_png(
         if (bodyH > 0) cursorY += bodyH + 14.0;
 
         CGFloat mainMediaH = 0.0;
-        if (mainReps.count == 1) {
+        if (mainSensitiveText.length > 0) {
+            mainMediaH = 96.0;
+        } else if (mainReps.count == 1) {
             NSSize fitSz = computeSingleImageFitSize(mainReps[0], contentW, 1040.0);
             mainMediaH = fitSz.height;
         } else if (mainReps.count == 2) {
@@ -444,6 +476,7 @@ uint8_t *termx_macos_render_tweet_card_png(
         NSAttributedString *qTrLabelAttr = nil;
         NSAttributedString *qBodyAttr = nil;
         NSBitmapImageRep *qMediaRep = nil;
+        NSString *qSensitiveText = @"";
         CGFloat qTrLabelH = 0.0;
         CGFloat qBodyH = 0.0;
         NSSize qMediaSz = NSZeroSize;
@@ -462,10 +495,15 @@ uint8_t *termx_macos_render_tweet_card_png(
                 qBodyAttr = makeStyledText(qBody, 15.0, NSFontWeightRegular, qColor, 5.0, NSLineBreakByWordWrapping);
                 qBodyH = measureTextHeight(qBodyAttr, qInnerW);
             }
-            qMediaRep = loadBitmapRep(nsStr(spec->quoted_media_path));
-            if (qMediaRep) {
-                qMediaSz = computeSingleImageFitSize(qMediaRep, qInnerW, 680.0);
-                qMediaH = qMediaSz.height;
+            qSensitiveText = nsStr(spec->quoted_sensitive_warning_text);
+            if (qSensitiveText.length > 0) {
+                qMediaH = 84.0;
+            } else {
+                qMediaRep = loadBitmapRep(nsStr(spec->quoted_media_path));
+                if (qMediaRep) {
+                    qMediaSz = computeSingleImageFitSize(qMediaRep, qInnerW, 680.0);
+                    qMediaH = qMediaSz.height;
+                }
             }
 
             quoteBoxH = qPad + 20.0; // quoted author row
@@ -618,9 +656,13 @@ uint8_t *termx_macos_render_tweet_card_png(
             drawY += bodyH + 14.0;
         }
 
-        // 5. Main Media Grid
+        // 5. Main Media Grid or Sensitive Warning Panel
         if (mainMediaH > 0) {
-            drawMediaGrid(mainReps, drawX, drawY, contentW, mainMediaH, totalH);
+            if (mainSensitiveText.length > 0) {
+                drawSensitiveWarningPanel(mainSensitiveText, drawX, drawY, contentW, mainMediaH, totalH);
+            } else {
+                drawMediaGrid(mainReps, drawX, drawY, contentW, mainMediaH, totalH);
+            }
             drawY += mainMediaH + 14.0;
         }
 
@@ -683,7 +725,10 @@ uint8_t *termx_macos_render_tweet_card_png(
                 qY += qBodyH;
             }
 
-            if (qMediaRep && qMediaH > 0) {
+            if (qSensitiveText.length > 0 && qMediaH > 0) {
+                qY += 10.0;
+                drawSensitiveWarningPanel(qSensitiveText, qX, qY, qInnerW, qMediaH, totalH);
+            } else if (qMediaRep && qMediaH > 0) {
                 qY += 10.0;
                 CGFloat qImgX = qX + round((qInnerW - qMediaSz.width) * 0.5);
                 drawImageRounded(qMediaRep, flipRect(qImgX, qY, qMediaSz.width, qMediaSz.height, totalH), 9.0, false);

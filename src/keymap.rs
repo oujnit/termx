@@ -135,6 +135,7 @@ pub const HELP_ENTRIES: &[BindingHelp] = &[
     BindingHelp { context: "推文与评论", keys: "r 或 i", description: "直接评论回复当前选中的推文或评论" },
     BindingHelp { context: "推文与评论", keys: "Q", description: "引用转发当前选中的推文并配文" },
     BindingHelp { context: "推文与评论", keys: "u", description: "打开当前推文作者的个人主页与历史推文" },
+    BindingHelp { context: "推文与评论", keys: "m 或 点击警告框", description: "显示或重新折叠隐藏含有敏感内容警告的配图与视频封面" },
     BindingHelp { context: "推文与评论", keys: "o / p / O", description: "全屏放大预览高清配图 / 复制高清配图到剪贴板 / 在 Finder 中定位原图" },
     BindingHelp { context: "推文与评论", keys: "s 或 :shot", description: "生成 2x Retina 高清推文段落卡片截图并直接复制到系统剪贴板" },
     BindingHelp { context: "推文与评论", keys: "y / Y / w", description: "复制推文正文 / 复制推文链接 / 用系统浏览器打开原帖或视频" },

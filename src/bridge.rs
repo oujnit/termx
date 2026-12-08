@@ -19,7 +19,7 @@ use crate::model::{BridgeCommand, FeedKind, Tweet, UserProfile, Viewer, WorkerEv
 use crate::store::Store;
 
 pub const EXTENSION_ID: &str = "gjcgohbobigfnbjbgcdihndfcdnjonoj";
-pub const EXPECTED_EXTENSION_VERSION: &str = "0.4.7";
+pub const EXPECTED_EXTENSION_VERSION: &str = "0.4.8";
 pub const HOST_NAME: &str = "dev.termx.bridge";
 pub const DEFAULT_BRIDGE_PORT: u16 = 17472;
 

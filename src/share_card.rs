@@ -25,6 +25,7 @@ mod ffi {
         pub is_translation: bool,
         pub media_paths: [*const c_char; 4],
         pub media_count: usize,
+        pub sensitive_warning_text: *const c_char,
         pub has_quoted: bool,
         pub quoted_author_name: *const c_char,
         pub quoted_author_handle: *const c_char,
@@ -34,6 +35,7 @@ mod ffi {
         pub quoted_body_text: *const c_char,
         pub quoted_is_translation: bool,
         pub quoted_media_path: *const c_char,
+        pub quoted_sensitive_warning_text: *const c_char,
         pub timestamp_text: *const c_char,
         pub stats_text: *const c_char,
         pub footer_source: *const c_char,
@@ -134,6 +136,8 @@ pub fn render_tweet_card_png(
     tw: &Tweet,
     show_main_translation: bool,
     show_quote_translation: bool,
+    reveal_main_sensitive: bool,
+    reveal_quote_sensitive: bool,
     media_paths: &BTreeMap<String, PathBuf>,
 ) -> Result<(Vec<u8>, u32, u32)> {
     use std::ffi::CString;
@@ -190,10 +194,23 @@ pub fn render_tweet_card_png(
         sanitize_terminal_text(&tw.text)
     };
 
+    let main_sensitive_hidden = !tw.media.is_empty() && tw.possibly_sensitive && !reveal_main_sensitive;
+    let c_main_sensitive = if main_sensitive_hidden {
+        let desc = match tw.sensitive_reason.as_deref() {
+            Some(r) if !r.trim().is_empty() => format!("以下可能含有敏感内容 · {}", r.trim()),
+            _ => "以下可能含有敏感内容".to_owned(),
+        };
+        cstr_clean(&desc)
+    } else {
+        CString::default()
+    };
+
     let mut main_media_cstrs: Vec<CString> = Vec::new();
-    for m in tw.media.iter().take(4) {
-        if let Some(c) = resolve_readable_path(&m.url) {
-            main_media_cstrs.push(c);
+    if !main_sensitive_hidden {
+        for m in tw.media.iter().take(4) {
+            if let Some(c) = resolve_readable_path(&m.url) {
+                main_media_cstrs.push(c);
+            }
         }
     }
     let c_author_avatar = if tw.author_avatar_url.is_empty() {
@@ -228,6 +245,7 @@ pub fn render_tweet_card_png(
     let mut q_is_tr = false;
     let mut c_q_avatar: Option<CString> = None;
     let mut c_q_media: Option<CString> = None;
+    let mut c_q_sensitive = CString::default();
 
     if let Some(q) = &tw.quoted {
         has_quoted = true;
@@ -249,7 +267,14 @@ pub fn render_tweet_card_png(
         } else {
             c_q_body = cstr_clean(&sanitize_terminal_text(&q.text));
         }
-        if let Some(first_qm) = q.media.first() {
+        let q_sens_hidden = !q.media.is_empty() && q.possibly_sensitive && !reveal_quote_sensitive;
+        if q_sens_hidden {
+            let desc = match q.sensitive_reason.as_deref() {
+                Some(r) if !r.trim().is_empty() => format!("以下可能含有敏感内容 · {}", r.trim()),
+                _ => "以下可能含有敏感内容".to_owned(),
+            };
+            c_q_sensitive = cstr_clean(&desc);
+        } else if let Some(first_qm) = q.media.first() {
             c_q_media = resolve_readable_path(&first_qm.url);
         }
     }
@@ -287,6 +312,7 @@ pub fn render_tweet_card_png(
         is_translation: use_main_tr,
         media_paths: media_ptrs,
         media_count: main_media_cstrs.len().min(4),
+        sensitive_warning_text: c_main_sensitive.as_ptr(),
         has_quoted,
         quoted_author_name: c_q_name.as_ptr(),
         quoted_author_handle: c_q_handle.as_ptr(),
@@ -300,6 +326,7 @@ pub fn render_tweet_card_png(
         quoted_media_path: c_q_media
             .as_ref()
             .map_or(std::ptr::null(), |c| c.as_ptr()),
+        quoted_sensitive_warning_text: c_q_sensitive.as_ptr(),
         timestamp_text: c_ts.as_ptr(),
         stats_text: c_stats.as_ptr(),
         footer_source: c_footer.as_ptr(),
@@ -335,6 +362,8 @@ pub fn copy_tweet_card_to_clipboard(
     tw: &Tweet,
     show_main_translation: bool,
     show_quote_translation: bool,
+    reveal_main_sensitive: bool,
+    reveal_quote_sensitive: bool,
     media_paths: &BTreeMap<String, PathBuf>,
 ) -> Result<(u32, u32)> {
     #[cfg(target_os = "macos")]
@@ -343,6 +372,8 @@ pub fn copy_tweet_card_to_clipboard(
             tw,
             show_main_translation,
             show_quote_translation,
+            reveal_main_sensitive,
+            reveal_quote_sensitive,
             media_paths,
         )?;
         // SAFETY: `png_bytes` points to valid contiguous PNG bytes.
@@ -359,6 +390,8 @@ pub fn copy_tweet_card_to_clipboard(
             tw,
             show_main_translation,
             show_quote_translation,
+            reveal_main_sensitive,
+            reveal_quote_sensitive,
             media_paths,
         );
         bail!("推文卡片离屏矢量渲染当前仅支持 macOS 原生图形环境")
@@ -457,7 +490,7 @@ mod tests {
             ..Tweet::default()
         };
         let (png, w, h) =
-            render_tweet_card_png(&tw, true, true, &media_paths).expect("render card png");
+            render_tweet_card_png(&tw, true, true, true, true, &media_paths).expect("render card png");
         assert_eq!(w, 1360);
         assert!(h > 600);
         assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
@@ -500,7 +533,7 @@ mod tests {
             height: 600,
         }];
         let (_p_png, p_w, p_h) =
-            render_tweet_card_png(&p_tw, true, false, &media_paths).expect("render portrait card");
+            render_tweet_card_png(&p_tw, true, false, true, true, &media_paths).expect("render portrait card");
         assert_eq!(p_w, 1360);
         // 576 * (600/420) = 823pt logical image height -> 2x Retina card height must exceed 1950px
         assert!(p_h > 1950, "expected full portrait height >1950px, got {p_h}");

@@ -623,11 +623,18 @@ function parseTweetObject(rawNode, retweetDepth = 0, quoteDepth = 0) {
   }
 
   const mediaList = [];
+  const sensitiveTags = new Set();
   const rawMedia = legacy.extended_entities?.media || legacy.entities?.media || [];
   for (const m of rawMedia) {
     if (!m) continue;
     if (m.url) {
       rawText = rawText.split(m.url).join("").trimEnd();
+    }
+    const sw = m.sensitive_media_warning || m.ext_sensitive_media_warning || null;
+    if (sw && typeof sw === "object") {
+      if (sw.adult_content) sensitiveTags.add("成人内容");
+      if (sw.graphic_violence) sensitiveTags.add("血腥暴力");
+      if (sw.other) sensitiveTags.add("敏感内容");
     }
     const previewUrl = m.media_url_https || m.media_url || "";
     if (!previewUrl) continue;
@@ -701,6 +708,11 @@ function parseTweetObject(rawNode, retweetDepth = 0, quoteDepth = 0) {
     }
   }
 
+  const hasSensitiveMedia =
+    mediaList.length > 0 &&
+    (sensitiveTags.size > 0 || Boolean(legacy.possibly_sensitive || tweet.possibly_sensitive));
+  const sensitiveReason = sensitiveTags.size > 0 ? [...sensitiveTags].join(" · ") : null;
+
   return {
     id: restId,
     conversation_id: String(legacy.conversation_id_str || restId),
@@ -713,6 +725,8 @@ function parseTweetObject(rawNode, retweetDepth = 0, quoteDepth = 0) {
     lang: String(legacy.lang || ""),
     text: cleanedText,
     is_truncated: isTruncated,
+    possibly_sensitive: hasSensitiveMedia,
+    sensitive_reason: sensitiveReason,
     translation,
     translation_source: translationSource,
     reply_count: Number(legacy.reply_count || 0),

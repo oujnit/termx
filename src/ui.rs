@@ -311,6 +311,7 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
     let mut hitboxes = Vec::new();
     let mut quote_hitboxes = Vec::new();
     let mut expand_hitboxes = Vec::new();
+    let mut sensitive_hitboxes = Vec::new();
     let mut slots = Vec::new();
     let mut untranslated = Vec::new();
     let mut out_vp_h = 0_u16;
@@ -331,6 +332,7 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
         &mut hitboxes,
         &mut quote_hitboxes,
         &mut expand_hitboxes,
+        &mut sensitive_hitboxes,
         &mut slots,
         &mut untranslated,
     );
@@ -343,6 +345,7 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
     app.timeline_hitboxes = hitboxes;
     app.timeline_quote_hitboxes = quote_hitboxes;
     app.timeline_expand_hitboxes = expand_hitboxes;
+    app.timeline_sensitive_hitboxes = sensitive_hitboxes;
     if emit_media {
         app.media_slots.extend(slots);
         app.visible_untranslated.extend(untranslated);
@@ -429,6 +432,7 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
     let mut hitboxes = Vec::new();
     let mut quote_hitboxes = Vec::new();
     let mut expand_hitboxes = Vec::new();
+    let mut sensitive_hitboxes = Vec::new();
     let mut slots = Vec::new();
     let mut untranslated = Vec::new();
     let mut out_vp_h = 0_u16;
@@ -449,6 +453,7 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
         &mut hitboxes,
         &mut quote_hitboxes,
         &mut expand_hitboxes,
+        &mut sensitive_hitboxes,
         &mut slots,
         &mut untranslated,
     );
@@ -461,6 +466,7 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
     app.thread_hitboxes = hitboxes;
     app.thread_quote_hitboxes = quote_hitboxes;
     app.thread_expand_hitboxes = expand_hitboxes;
+    app.thread_sensitive_hitboxes = sensitive_hitboxes;
     if emit_media {
         app.media_slots.extend(slots);
         app.visible_untranslated.extend(untranslated);
@@ -484,6 +490,7 @@ fn render_tweet_list(
     hitboxes: &mut Vec<(Rect, usize)>,
     quote_hitboxes: &mut Vec<(Rect, usize)>,
     expand_hitboxes: &mut Vec<(Rect, usize)>,
+    sensitive_hitboxes: &mut Vec<(Rect, usize)>,
     media_slots: &mut Vec<MediaSlot>,
     untranslated: &mut Vec<(String, String)>,
 ) {
@@ -513,6 +520,7 @@ fn render_tweet_list(
                 &app.hidden_translations,
                 &app.expanded_tweets,
                 &app.hydrating_tweets,
+                &app.revealed_sensitive_media,
                 app.spinner_char(),
             )
         })
@@ -585,6 +593,7 @@ fn render_tweet_list(
             };
         push_span_hitbox(card.quote_line_span, quote_hitboxes);
         push_span_hitbox(card.expand_line_span, expand_hitboxes);
+        push_span_hitbox(card.sensitive_line_span, sensitive_hitboxes);
 
         let tw_ref = &tweets[idx];
         if !app.hidden_translations.contains(&tw_ref.id) && tw_ref.needs_chinese_translation() {
@@ -822,6 +831,7 @@ struct PreparedCard {
     focal_avatar: Option<(String, u16)>,
     quote_line_span: Option<(u16, u16)>,
     expand_line_span: Option<(u16, u16)>,
+    sensitive_line_span: Option<(u16, u16)>,
     inline_media: Option<(String, u16, u16)>,
     bottom_lines: Vec<Line<'static>>,
     total_height: u16,
@@ -847,6 +857,7 @@ fn prepare_card(
     hidden_translations: &std::collections::HashSet<String>,
     expanded_tweets: &std::collections::HashSet<String>,
     hydrating_tweets: &std::collections::HashSet<String>,
+    revealed_sensitive: &std::collections::HashSet<String>,
     spinner: &str,
 ) -> PreparedCard {
     let marker = if selected { "▌ " } else { "  " };
@@ -1172,22 +1183,97 @@ fn prepare_card(
     };
 
     let mut inline_media = None;
+    let mut sensitive_line_span = None;
     if let Some(m) = primary_media {
-        let badge = match m.kind.as_str() {
-            "video" => format!("🎬 视频 · 共 {media_count} 项 · v IINA硬解播放 · o 封面 · p 复制封面"),
-            "gif" => "🎞 GIF 动图 · v IINA循环播放 · o 预览 · p 复制".to_owned(),
-            _ if media_count > 1 => {
-                format!("🖼 共 {media_count} 张图片 · o 翻页预览 · p 复制图片 · O Finder")
+        let sensitive_info = tw.effective_sensitive_media();
+        let is_sensitive_hidden = sensitive_info
+            .as_ref()
+            .is_some_and(|(owner_id, _)| !revealed_sensitive.contains(*owner_id));
+
+        if let Some((_, sens_reason)) = sensitive_info
+            && is_sensitive_hidden
+        {
+            let box_start = u16::try_from(top_lines.len()).unwrap_or(0);
+            let box_inner_w = text_width.saturating_sub(2).clamp(20, 58);
+            let border_color = Style::default().fg(WARNING);
+
+            top_lines.push(Line::from(vec![
+                Span::styled(marker.to_owned(), marker_style),
+                Span::styled(format!("╭{}╮", "─".repeat(box_inner_w)), border_color),
+            ]));
+
+            let warn_title = match sens_reason {
+                Some(r) if !r.trim().is_empty() => {
+                    format!(" 🙈 内容警告：以下可能含有敏感内容 · {}", sanitize_terminal_line(r))
+                }
+                _ => " 🙈 内容警告：以下可能含有敏感内容".to_owned(),
+            };
+            let fitted_l1 = truncate_cells(&warn_title, box_inner_w.saturating_sub(1));
+            let pad_l1 = " ".repeat(box_inner_w.saturating_sub(fitted_l1.width()));
+            top_lines.push(Line::from(vec![
+                Span::styled(marker.to_owned(), marker_style),
+                Span::styled("│", border_color),
+                Span::styled(
+                    fitted_l1,
+                    Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(pad_l1),
+                Span::styled("│", border_color),
+            ]));
+
+            let btn = "▸ 显示原图 ";
+            let btn_w = btn.width();
+            let hint_raw = if box_inner_w > btn_w + 14 {
+                "    按 m 或鼠标点击此处加载并显示媒体"
+            } else {
+                " 按 m 或点击显示"
+            };
+            let fitted_l2 = truncate_cells(hint_raw, box_inner_w.saturating_sub(btn_w + 1));
+            let pad_l2 = " ".repeat(box_inner_w.saturating_sub(fitted_l2.width() + btn_w));
+            top_lines.push(Line::from(vec![
+                Span::styled(marker.to_owned(), marker_style),
+                Span::styled("│", border_color),
+                Span::styled(fitted_l2, Style::default().fg(MUTED)),
+                Span::raw(pad_l2),
+                Span::styled(btn, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Span::styled("│", border_color),
+            ]));
+
+            top_lines.push(Line::from(vec![
+                Span::styled(marker.to_owned(), marker_style),
+                Span::styled(format!("╰{}╯", "─".repeat(box_inner_w)), border_color),
+            ]));
+            sensitive_line_span = Some((box_start, 4));
+        } else {
+            if sensitive_info.is_some() {
+                let rev_y = u16::try_from(top_lines.len()).unwrap_or(0);
+                top_lines.push(Line::from(vec![
+                    Span::styled(marker.to_owned(), marker_style),
+                    Span::styled(
+                        "👁 已显示敏感媒体 · 再按 m 或点击此处可重新隐藏",
+                        Style::default().fg(WARNING),
+                    ),
+                ]));
+                sensitive_line_span = Some((rev_y, 1));
             }
-            _ => "🖼 图片 · o 放大 · p 复制图片 · O Finder".to_owned(),
-        };
-        top_lines.push(Line::from(vec![
-            Span::styled(marker.to_owned(), marker_style),
-            Span::styled(badge, Style::default().fg(Color::LightBlue)),
-        ]));
-        if inline_images && !m.url.is_empty() {
-            let slot_w = width.saturating_sub(4).clamp(16, 44);
-            inline_media = Some((m.url.clone(), slot_w, INLINE_IMG_HEIGHT));
+            let badge = match m.kind.as_str() {
+                "video" => format!(
+                    "🎬 视频 · 共 {media_count} 项 · v IINA硬解播放 · o 封面 · p 复制封面"
+                ),
+                "gif" => "🎞 GIF 动图 · v IINA循环播放 · o 预览 · p 复制".to_owned(),
+                _ if media_count > 1 => {
+                    format!("🖼 共 {media_count} 张图片 · o 翻页预览 · p 复制图片 · O Finder")
+                }
+                _ => "🖼 图片 · o 放大 · p 复制图片 · O Finder".to_owned(),
+            };
+            top_lines.push(Line::from(vec![
+                Span::styled(marker.to_owned(), marker_style),
+                Span::styled(badge, Style::default().fg(Color::LightBlue)),
+            ]));
+            if inline_images && !m.url.is_empty() {
+                let slot_w = width.saturating_sub(4).clamp(16, 44);
+                inline_media = Some((m.url.clone(), slot_w, INLINE_IMG_HEIGHT));
+            }
         }
     }
 
@@ -1251,6 +1337,7 @@ fn prepare_card(
         focal_avatar,
         quote_line_span,
         expand_line_span,
+        sensitive_line_span,
         inline_media,
         bottom_lines,
         total_height: top_h + img_h + bot_h,
