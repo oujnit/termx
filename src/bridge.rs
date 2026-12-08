@@ -19,7 +19,7 @@ use crate::model::{BridgeCommand, FeedKind, Tweet, UserProfile, Viewer, WorkerEv
 use crate::store::Store;
 
 pub const EXTENSION_ID: &str = "gjcgohbobigfnbjbgcdihndfcdnjonoj";
-pub const EXPECTED_EXTENSION_VERSION: &str = "0.4.6";
+pub const EXPECTED_EXTENSION_VERSION: &str = "0.4.7";
 pub const HOST_NAME: &str = "dev.termx.bridge";
 pub const DEFAULT_BRIDGE_PORT: u16 = 17472;
 
@@ -606,6 +606,8 @@ async fn worker_loop(
             FeedKind::ForYou,
             FeedKind::Following,
             FeedKind::Bookmarks,
+            FeedKind::Likes,
+            FeedKind::LikedMe,
             FeedKind::Mentions,
         ] {
             if let Ok(tweets) = store_ref.load_feed(&kind.storage_key(), 80).await
@@ -1314,6 +1316,8 @@ async fn spawn_feed_rpc(
         FeedKind::ForYou => json!({ "op": "feed", "kind": "for_you", "cursor": cursor }),
         FeedKind::Following => json!({ "op": "feed", "kind": "following", "cursor": cursor }),
         FeedKind::Bookmarks => json!({ "op": "feed", "kind": "bookmarks", "cursor": cursor }),
+        FeedKind::Likes => json!({ "op": "feed", "kind": "likes", "cursor": cursor }),
+        FeedKind::LikedMe => json!({ "op": "feed", "kind": "liked_me", "cursor": cursor }),
         FeedKind::Mentions => json!({ "op": "feed", "kind": "mentions", "cursor": cursor }),
         FeedKind::Search(q) => json!({ "op": "search", "query": q, "cursor": cursor }),
         FeedKind::User(h) => json!({ "op": "user_tweets", "handle": h, "cursor": cursor }),

@@ -136,6 +136,8 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("open", "在系统浏览器打开当前选中推文"),
     ("refresh", "回到顶部并刷新当前主页流或评论串"),
     ("home", "一键回到 For You 主页顶部并重新加载最新推荐流"),
+    ("likes", "打开我点赞过的帖子列表"),
+    ("liked", "查看别人对我的帖子点赞的通知流"),
     ("status", "查看 Chrome 桥接、登录账号与终端图形协议状态"),
     ("reload", "重新加载 config.lua 配置文件"),
     ("help", "打开快捷键与命令帮助"),
@@ -210,6 +212,8 @@ impl AppState {
             FeedKind::ForYou,
             FeedKind::Following,
             FeedKind::Bookmarks,
+            FeedKind::Likes,
+            FeedKind::LikedMe,
             FeedKind::Mentions,
         ];
         for custom in &config.feeds {
@@ -1919,6 +1923,12 @@ impl AppState {
             self.sidebar_cursor = 0;
             return self.refresh_timeline_feed();
         }
+        if cmd == "likes" {
+            return self.open_or_switch_feed(FeedKind::Likes);
+        }
+        if cmd == "liked" || cmd == "liked-me" || cmd == "notifications" {
+            return self.open_or_switch_feed(FeedKind::LikedMe);
+        }
         if cmd == "post" {
             self.begin_new_post();
             return Vec::new();
@@ -2508,7 +2518,7 @@ impl AppState {
     }
 
     fn toggle_selected_like(&mut self) -> Vec<BridgeCommand> {
-        let Some(tw) = self.selected_tweet() else {
+        let Some(tw) = self.selected_tweet().cloned() else {
             return Vec::new();
         };
         let tweet_id = tw.id.clone();
@@ -2521,6 +2531,29 @@ impl AppState {
                 item.like_count.saturating_sub(1)
             };
         });
+
+        let mut updated_tw = tw;
+        updated_tw.favorited = next_like;
+        updated_tw.like_count = if next_like {
+            updated_tw.like_count.saturating_add(1)
+        } else {
+            updated_tw.like_count.saturating_sub(1)
+        };
+        if let Some(likes_view) = self.feed_views.get_mut(&FeedKind::Likes)
+            && !likes_view.tweets.is_empty()
+        {
+            if next_like {
+                if !likes_view.tweets.iter().any(|x| x.id == tweet_id) {
+                    likes_view.tweets.insert(0, updated_tw);
+                }
+            } else {
+                likes_view.tweets.retain(|x| x.id != tweet_id);
+                if likes_view.selected >= likes_view.tweets.len() && !likes_view.tweets.is_empty() {
+                    likes_view.selected = likes_view.tweets.len() - 1;
+                }
+            }
+        }
+
         vec![BridgeCommand::ToggleLike {
             tweet_id,
             like: next_like,

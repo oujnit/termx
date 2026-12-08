@@ -320,6 +320,7 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
         inner,
         &tweets,
         None,
+        matches!(kind, crate::model::FeedKind::LikedMe),
         selected.min(tweets.len() - 1),
         focused,
         &mut scroll_top,
@@ -437,6 +438,7 @@ fn render_thread_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emi
         inner,
         &tweets,
         Some(focal_id.as_str()),
+        true,
         selected.min(tweets.len() - 1),
         focused,
         &mut scroll_top,
@@ -471,6 +473,7 @@ fn render_tweet_list(
     inner: Rect,
     tweets: &[Tweet],
     focal_id: Option<&str>,
+    show_liked_banner: bool,
     selected: usize,
     pane_focused: bool,
     scroll_top: &mut usize,
@@ -502,6 +505,7 @@ fn render_tweet_list(
                 tw,
                 role,
                 in_thread_pane,
+                show_liked_banner && (!in_thread_pane || role == ThreadRole::FocalPost),
                 idx == selected,
                 pane_focused,
                 inner.width,
@@ -835,6 +839,7 @@ fn prepare_card(
     tw: &Tweet,
     role: ThreadRole,
     in_thread_pane: bool,
+    show_liked_banner: bool,
     selected: bool,
     pane_focused: bool,
     width: u16,
@@ -895,6 +900,19 @@ fn prepare_card(
             ]));
         }
         ThreadRole::Normal => {}
+    }
+
+    if show_liked_banner
+        && let Some(like_note) = &tw.liked_by_summary
+        && !like_note.trim().is_empty()
+    {
+        top_lines.push(Line::from(vec![
+            Span::styled(marker.to_owned(), marker_style),
+            Span::styled(
+                format!("♥ {}", sanitize_terminal_line(like_note)),
+                Style::default().fg(LIKE_COLOR).add_modifier(Modifier::BOLD),
+            ),
+        ]));
     }
 
     if let Some(reposter) = &tw.reposted_by {

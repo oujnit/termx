@@ -140,6 +140,26 @@ async function getCt0Cookie() {
   return cookie?.value || null;
 }
 
+async function resolveViewerId() {
+  if (directClient?.viewer?.id) {
+    return String(directClient.viewer.id);
+  }
+  try {
+    const client = await ensureDirectClient(false);
+    if (client?.viewer?.id) {
+      return String(client.viewer.id);
+    }
+  } catch (_) {}
+  try {
+    const twid = await chrome.cookies.get({ url: "https://x.com/", name: "twid" });
+    const m = twid?.value && String(twid.value).match(/u(?:%3D|=)(\d+)/i);
+    if (m && m[1]) {
+      return m[1];
+    }
+  } catch (_) {}
+  return null;
+}
+
 function parseOperationsFromBundle(source, targetMap) {
   const unquote = (raw) => [...raw.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
   for (const match of source.matchAll(GQL_OP_REGEX)) {
@@ -233,7 +253,7 @@ async function ensureDirectClient(forceReload = false) {
     for (const u of discoverChunkUrls(html, "bundle.Notifications")) bundleUrls.add(u);
     for (const u of discoverChunkUrls(html, "bundle.TweetDetail").slice(0, 2)) bundleUrls.add(u);
     for (const u of discoverChunkUrls(html, "bundle.Search").slice(0, 2)) bundleUrls.add(u);
-    for (const u of discoverChunkUrls(html, "bundle.UserProfile").slice(0, 2)) bundleUrls.add(u);
+    for (const u of discoverChunkUrls(html, "bundle.UserProfile")) bundleUrls.add(u);
     for (const u of discoverChunkUrls(html, "bundle.Compose").slice(0, 2)) bundleUrls.add(u);
 
     await Promise.all(
@@ -772,6 +792,116 @@ function normalizeTimeline(rootJson) {
   };
 }
 
+function normalizeLikedMeNotifications(rootJson) {
+  const tweets = [];
+  const seenIds = new Set();
+  let topCursor = null;
+  let bottomCursor = null;
+
+  function visit(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+
+    if (typeof node.value === "string") {
+      const cType = node.cursorType || "";
+      const eId = typeof node.entryId === "string" ? node.entryId : "";
+      if (cType === "Top" || eId.startsWith("cursor-top-")) {
+        topCursor = topCursor || node.value;
+      } else if (
+        cType === "Bottom" ||
+        cType === "ShowMoreThreads" ||
+        eId.startsWith("cursor-bottom-")
+      ) {
+        bottomCursor = node.value;
+      }
+    }
+
+    const isNotifNode =
+      node.__typename === "TimelineNotification" ||
+      node.itemType === "TimelineNotification" ||
+      Boolean((node.icon || node.notification_icon) && (node.template || node.rich_message || node.message));
+
+    if (isNotifNode) {
+      const iconId = String(node.icon?.id || node.notification_icon || "").toLowerCase();
+      const rawMsg = decodeHtmlEntities(
+        node.rich_message?.text || node.message?.text || ""
+      ).trim();
+      const isNonLikeIcon =
+        iconId.includes("retweet") ||
+        iconId.includes("person") ||
+        iconId.includes("reply") ||
+        iconId.includes("bird") ||
+        iconId.includes("bell") ||
+        iconId.includes("security");
+      const isLike =
+        iconId.includes("heart") ||
+        iconId.includes("like") ||
+        (!isNonLikeIcon && /赞了|喜歡了|喜欢了|\bliked\b/i.test(rawMsg));
+
+      if (isLike) {
+        const agg =
+          node.template?.aggregateUserActionsV1 ||
+          node.template?.aggregate_user_actions_v1 ||
+          node.template ||
+          {};
+        const fromRaw = agg.fromUsers || agg.from_users || [];
+        const actors = [];
+        for (const item of fromRaw) {
+          const u = extractUser(item?.userResults || item?.user_results || item?.user || item);
+          if (u) actors.push(u);
+        }
+
+        const targets = agg.targetObjects || agg.target_objects || [];
+        let targetTweetNode = null;
+        for (const t of targets) {
+          if (t?.tweetResults || t?.tweet_results || t?.tweet) {
+            targetTweetNode = t.tweetResults || t.tweet_results || t.tweet;
+            break;
+          }
+        }
+        if (!targetTweetNode && (node.tweetResults || node.tweet_results)) {
+          targetTweetNode = node.tweetResults || node.tweet_results;
+        }
+
+        const parsed = targetTweetNode ? parseTweetObject(targetTweetNode, 0) : null;
+        if (parsed && !seenIds.has(parsed.id)) {
+          seenIds.add(parsed.id);
+          let summary = rawMsg;
+          if (actors.length > 0 && actors[0].handle) {
+            if (!summary) {
+              summary =
+                actors.length > 1
+                  ? `${actors[0].name} @${actors[0].handle} 等 ${actors.length} 人赞了你的帖子`
+                  : `${actors[0].name} @${actors[0].handle} 赞了你的帖子`;
+            } else if (!summary.includes("@")) {
+              summary = `${summary} · @${actors[0].handle}`;
+            }
+          }
+          parsed.liked_by_summary = summary || "有人赞了你的帖子";
+          tweets.push(parsed);
+        }
+      }
+      return;
+    }
+
+    for (const val of Object.values(node)) {
+      if (val && typeof val === "object") {
+        visit(val);
+      }
+    }
+  }
+
+  visit(rootJson);
+  return {
+    tweets,
+    top_cursor: topCursor,
+    bottom_cursor: bottomCursor,
+  };
+}
+
 function base64ToUint8Array(b64) {
   const binary = atob(b64);
   const len = binary.length;
@@ -969,6 +1099,46 @@ async function dispatchOp(msg) {
       if (cursor) vars.cursor = cursor;
       const { json, viewer } = await runGraphql("Bookmarks", "GET", vars);
       return { ...normalizeTimeline(json), viewer };
+    }
+    if (kind === "likes") {
+      const uid = await resolveViewerId();
+      if (!uid) {
+        throw new Error("无法识别当前登录用户 ID 以查询点赞列表");
+      }
+      const vars = {
+        userId: String(uid),
+        count: 25,
+        includePromotedContent: false,
+        withClientEventToken: false,
+        withBirdwatchNotes: false,
+        withVoice: true,
+        withV2Timeline: true,
+      };
+      if (cursor) vars.cursor = cursor;
+      const { json, viewer } = await runGraphql("Likes", "GET", vars);
+      return { ...normalizeTimeline(json), viewer };
+    }
+    if (kind === "liked_me") {
+      // Try X's native "Likes" filtered notifications timeline first, then fall back to "All" filtered by heart_icon.
+      let lastViewer = null;
+      for (const tlType of ["Likes", "All"]) {
+        try {
+          const vars = {
+            timeline_type: tlType,
+            count: 40,
+          };
+          if (cursor) vars.cursor = cursor;
+          const { json, viewer } = await runGraphql("NotificationsTimeline", "GET", vars);
+          lastViewer = viewer || lastViewer;
+          const normalized = normalizeLikedMeNotifications(json);
+          if (normalized.tweets.length > 0 || cursor || tlType === "All") {
+            return { ...normalized, viewer: lastViewer };
+          }
+        } catch (err) {
+          if (tlType === "All") throw err;
+        }
+      }
+      return { tweets: [], top_cursor: null, bottom_cursor: null, viewer: lastViewer };
     }
     if (kind === "mentions") {
       const client = await ensureDirectClient(false);

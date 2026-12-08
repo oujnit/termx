@@ -96,6 +96,8 @@ pub struct Tweet {
     #[serde(default)]
     pub reposted_by: Option<String>,
     #[serde(default)]
+    pub liked_by_summary: Option<String>,
+    #[serde(default)]
     pub quoted: Option<Box<Tweet>>,
     #[serde(default)]
     pub media: Vec<TweetMedia>,
@@ -245,6 +247,9 @@ impl Tweet {
     pub fn preserve_richer_text_from(&mut self, existing: &Self) {
         if self.author_avatar_url.is_empty() && !existing.author_avatar_url.is_empty() {
             self.author_avatar_url = existing.author_avatar_url.clone();
+        }
+        if self.liked_by_summary.is_none() && existing.liked_by_summary.is_some() {
+            self.liked_by_summary = existing.liked_by_summary.clone();
         }
         if !existing.is_truncated && existing.text.chars().count() > self.text.chars().count() {
             self.text = existing.text.clone();
@@ -407,6 +412,8 @@ pub enum FeedKind {
     ForYou,
     Following,
     Bookmarks,
+    Likes,
+    LikedMe,
     Mentions,
     Search(String),
     User(String),
@@ -419,6 +426,8 @@ impl FeedKind {
             Self::ForYou => "feed:for_you".to_owned(),
             Self::Following => "feed:following".to_owned(),
             Self::Bookmarks => "feed:bookmarks".to_owned(),
+            Self::Likes => "feed:likes".to_owned(),
+            Self::LikedMe => "feed:liked_me".to_owned(),
             Self::Mentions => "feed:mentions".to_owned(),
             Self::Search(q) => format!("search:{}", q.trim().to_lowercase()),
             Self::User(u) => format!("user:{}", u.trim().trim_start_matches('@').to_lowercase()),
@@ -431,6 +440,8 @@ impl FeedKind {
             Self::ForYou => "For You".to_owned(),
             Self::Following => "Following".to_owned(),
             Self::Bookmarks => "Bookmarks".to_owned(),
+            Self::Likes => "Likes".to_owned(),
+            Self::LikedMe => "Liked Me".to_owned(),
             Self::Mentions => "Mentions".to_owned(),
             Self::Search(q) => format!("? {q}"),
             Self::User(u) => format!("@{}", u.trim_start_matches('@')),
@@ -441,7 +452,12 @@ impl FeedKind {
     pub const fn is_builtin(&self) -> bool {
         matches!(
             self,
-            Self::ForYou | Self::Following | Self::Bookmarks | Self::Mentions
+            Self::ForYou
+                | Self::Following
+                | Self::Bookmarks
+                | Self::Likes
+                | Self::LikedMe
+                | Self::Mentions
         )
     }
 }

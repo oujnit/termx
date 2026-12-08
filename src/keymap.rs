@@ -147,5 +147,6 @@ pub const HELP_ENTRIES: &[BindingHelp] = &[
     BindingHelp { context: "编辑发布", keys: "Esc", description: "退出编辑并自动保存本地草稿" },
     BindingHelp { context: "命令栏", keys: ":search <关键词>", description: "实时调用 X 搜索全网最新推文并新建搜索流" },
     BindingHelp { context: "命令栏", keys: ":user <@用户名>", description: "查找并打开任意 X 用户主页流" },
+    BindingHelp { context: "命令栏", keys: ":likes / :liked / :home", description: "查看我点赞过的帖子 / 查看别人赞我的通知流 / 回顶刷新推荐主页" },
     BindingHelp { context: "命令栏", keys: ":status / :reload", description: "查看桥接连接与图形协议状态 / 热重载 config.lua" },
 ];

@@ -224,7 +224,49 @@ impl Store {
                 };
             }
         })
-        .await
+        .await?;
+
+        let conn = self.conn.lock().await;
+        if liked {
+            let mut ids = Vec::new();
+            if let Ok(mut rows) = conn
+                .query(
+                    "SELECT tweet_id FROM feed_items WHERE feed_key = 'feed:likes' ORDER BY seq ASC",
+                    (),
+                )
+                .await
+            {
+                while let Ok(Some(r)) = rows.next().await {
+                    if let Ok(id) = r.get::<String>(0)
+                        && id != tweet_id
+                    {
+                        ids.push(id);
+                    }
+                }
+            }
+            if !ids.is_empty() {
+                ids.insert(0, tweet_id.to_owned());
+                let _ = conn
+                    .execute("DELETE FROM feed_items WHERE feed_key = 'feed:likes'", ())
+                    .await;
+                for (idx, tid) in ids.iter().take(MAX_FEED_ITEMS).enumerate() {
+                    let _ = conn
+                        .execute(
+                            "INSERT INTO feed_items (feed_key, seq, tweet_id) VALUES ('feed:likes', ?1, ?2)",
+                            params![idx as i64, tid.as_str()],
+                        )
+                        .await;
+                }
+            }
+        } else {
+            let _ = conn
+                .execute(
+                    "DELETE FROM feed_items WHERE feed_key = 'feed:likes' AND tweet_id = ?1",
+                    params![tweet_id],
+                )
+                .await;
+        }
+        Ok(())
     }
 
     pub async fn set_retweeted(&self, tweet_id: &str, retweeted: bool) -> Result<()> {
