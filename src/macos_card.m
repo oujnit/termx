@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreImage/CoreImage.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -30,6 +31,7 @@ typedef struct {
     const char *timestamp_text;
     const char *stats_text;
     const char *footer_source;
+    const char *permalink_url;
 } TermxCardSpec;
 
 static NSString *nsStr(const char *cstr) {
@@ -197,6 +199,61 @@ static void drawCircularAvatar(NSBitmapImageRep *rep, NSRect ovalRect) {
     [ring stroke];
 }
 
+static CGImageRef createCrispQRCodeCGImage(NSString *urlText) {
+    if (!urlText || urlText.length == 0) return NULL;
+    NSData *data = [urlText dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data || data.length == 0) return NULL;
+
+    CIFilter *qrFilter = [CIFilter filterWithName:@"CIQRCodeGenerator"];
+    if (!qrFilter) return NULL;
+    [qrFilter setDefaults];
+    [qrFilter setValue:data forKey:@"inputMessage"];
+    [qrFilter setValue:@"M" forKey:@"inputCorrectionLevel"];
+    CIImage *rawQr = qrFilter.outputImage;
+    if (!rawQr) return NULL;
+
+    // Tint modules to deep slate (#0F172A) on soft silver-white (#EBF1F8) for 100% scanner contrast
+    CIFilter *colorFilter = [CIFilter filterWithName:@"CIFalseColor"];
+    CIImage *coloredQr = rawQr;
+    if (colorFilter) {
+        [colorFilter setDefaults];
+        [colorFilter setValue:rawQr forKey:kCIInputImageKey];
+        [colorFilter setValue:[CIColor colorWithRed:15.0/255.0 green:23.0/255.0 blue:42.0/255.0 alpha:1.0]
+                       forKey:@"inputColor0"];
+        [colorFilter setValue:[CIColor colorWithRed:235.0/255.0 green:241.0/255.0 blue:248.0/255.0 alpha:1.0]
+                       forKey:@"inputColor1"];
+        if (colorFilter.outputImage) {
+            coloredQr = colorFilter.outputImage;
+        }
+    }
+
+    CIContext *ciCtx = [CIContext contextWithOptions:nil];
+    if (!ciCtx) return NULL;
+    return [ciCtx createCGImage:coloredQr fromRect:coloredQr.extent];
+}
+
+static void drawQRCodeBadge(CGImageRef qrImg, NSRect boxRect) {
+    if (!qrImg) return;
+    [NSGraphicsContext saveGraphicsState];
+    NSBezierPath *bgPath = [NSBezierPath bezierPathWithRoundedRect:boxRect xRadius:8.5 yRadius:8.5];
+    [rgbaHex(0xEBF1F8, 1.0) setFill];
+    [bgPath fill];
+
+    CGContextRef cg = [[NSGraphicsContext currentContext] CGContext];
+    if (cg) {
+        CGContextSaveGState(cg);
+        CGContextSetInterpolationQuality(cg, kCGInterpolationNone);
+        NSRect inner = NSInsetRect(boxRect, 4.0, 4.0);
+        CGContextDrawImage(cg, NSRectToCGRect(inner), qrImg);
+        CGContextRestoreGState(cg);
+    }
+
+    bgPath.lineWidth = 1.0;
+    [rgbaHex(0x3B4D6B, 0.65) setStroke];
+    [bgPath stroke];
+    [NSGraphicsContext restoreGraphicsState];
+}
+
 static void drawVerifiedBadge(CGFloat x, CGFloat topY, CGFloat size, CGFloat totalH) {
     NSRect r = flipRect(x, topY, size, size, totalH);
     NSBezierPath *circle = [NSBezierPath bezierPathWithOvalInRect:r];
@@ -323,6 +380,8 @@ uint8_t *termx_macos_render_tweet_card_png(
         NSString *timestampText = nsStr(spec->timestamp_text);
         NSString *statsText = nsStr(spec->stats_text);
         NSString *footerSource = nsStr(spec->footer_source);
+        NSString *permalinkUrl = nsStr(spec->permalink_url);
+        CGImageRef qrCgImage = createCrispQRCodeCGImage(permalinkUrl);
 
         // Load main media images
         NSMutableArray<NSBitmapImageRep *> *mainReps = [NSMutableArray array];
@@ -417,16 +476,24 @@ uint8_t *termx_macos_render_tweet_card_png(
             cursorY += quoteBoxH + 14.0;
         }
 
-        // Footer separator + metadata line(s)
+        // Footer separator + metadata + optional QR code block
+        const CGFloat qrBoxSize = qrCgImage ? 62.0 : 0.0;
+        CGFloat footerLeftW = qrCgImage ? (contentW - qrBoxSize - 18.0) : (contentW - 140.0);
+
         NSMutableArray<NSString *> *metaParts = [NSMutableArray array];
         if (timestampText.length > 0) [metaParts addObject:timestampText];
         if (statsText.length > 0) [metaParts addObject:statsText];
         NSString *metaCombined = [metaParts componentsJoinedByString:@"  ·  "];
-        NSAttributedString *metaAttr = makeStyledText(metaCombined, 13.0, NSFontWeightRegular, rgbaHex(0x8A99B2, 1.0), 3.0, NSLineBreakByWordWrapping);
-        CGFloat footerLeftW = contentW - 140.0;
+        NSAttributedString *metaAttr = makeStyledText(metaCombined, 13.0, NSFontWeightRegular, rgbaHex(0x94A3B8, 1.0), 3.0, NSLineBreakByWordWrapping);
         CGFloat metaH = MAX(18.0, measureTextHeight(metaAttr, footerLeftW));
 
-        cursorY += 4.0 + 1.0 + 14.0 + metaH + 24.0;
+        CGFloat footerBlockH = metaH;
+        if (qrCgImage) {
+            CGFloat textStackH = metaH + 4.0 + 17.0 + 3.0 + 17.0;
+            footerBlockH = MAX(qrBoxSize, textStackH);
+        }
+
+        cursorY += 4.0 + 1.0 + 14.0 + footerBlockH + 22.0;
         CGFloat cardH = ceil(cursorY);
         CGFloat totalH = cardH + outerPad * 2.0;
 
@@ -444,11 +511,17 @@ uint8_t *termx_macos_render_tweet_card_png(
                       colorSpaceName:NSCalibratedRGBColorSpace
                          bytesPerRow:0
                         bitsPerPixel:0];
-        if (!canvas) return NULL;
+        if (!canvas) {
+            if (qrCgImage) CGImageRelease(qrCgImage);
+            return NULL;
+        }
         [canvas setSize:NSMakeSize(logicalW, totalH)];
 
         NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:canvas];
-        if (!ctx) return NULL;
+        if (!ctx) {
+            if (qrCgImage) CGImageRelease(qrCgImage);
+            return NULL;
+        }
 
         [NSGraphicsContext saveGraphicsState];
         [NSGraphicsContext setCurrentContext:ctx];
@@ -619,24 +692,53 @@ uint8_t *termx_macos_render_tweet_card_png(
             drawY += quoteBoxH + 14.0;
         }
 
-        // 7. Footer Divider & Timestamp / Stats / Watermark
+        // 7. Footer Divider & Timestamp / Stats / QR Code
         drawY += 4.0;
         NSRect lineRect = flipRect(drawX, drawY, contentW, 1.0, totalH);
         [rgbaHex(0x26354F, 1.0) setFill];
         NSRectFill(lineRect);
-        drawY += 15.0;
+        drawY += 14.0;
 
-        if (metaAttr.length > 0) {
-            [metaAttr drawWithRect:flipRect(drawX, drawY, footerLeftW, metaH, totalH)
+        if (qrCgImage) {
+            CGFloat textStackH = metaH + 4.0 + 17.0 + 3.0 + 17.0;
+            CGFloat leftStartY = drawY + MAX(0.0, round((footerBlockH - textStackH) * 0.5));
+            CGFloat curLeftY = leftStartY;
+
+            if (metaAttr.length > 0) {
+                [metaAttr drawWithRect:flipRect(drawX, curLeftY, footerLeftW, metaH, totalH)
+                               options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+            }
+            curLeftY += metaH + 4.0;
+
+            NSString *displayLink = [permalinkUrl hasPrefix:@"https://"]
+                ? [permalinkUrl substringFromIndex:8]
+                : (footerSource.length > 0 ? footerSource : permalinkUrl);
+            NSAttributedString *linkAttr = makeStyledText(displayLink, 12.5, NSFontWeightMedium, rgbaHex(0x64748B, 1.0), 0.0, NSLineBreakByTruncatingMiddle);
+            [linkAttr drawWithRect:flipRect(drawX, curLeftY, footerLeftW, 17.0, totalH)
                            options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
-        }
+            curLeftY += 17.0 + 3.0;
 
-        if (footerSource.length > 0) {
-            NSAttributedString *srcAttr = makeStyledText(footerSource, 12.5, NSFontWeightMedium, rgbaHex(0x5E7291, 1.0), 0.0, NSLineBreakByTruncatingHead);
-            NSSize srcSz = [srcAttr size];
-            CGFloat sw = MIN(ceil(srcSz.width) + 2.0, 145.0);
-            [srcAttr drawWithRect:flipRect(drawX + contentW - sw, drawY + 0.5, sw, 18.0, totalH)
-                          options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+            NSAttributedString *scanHintAttr = makeStyledText(@"扫码跳转 X 查看原帖与完整评论 ↗", 12.0, NSFontWeightMedium, rgbaHex(0x7DD3FC, 0.80), 0.0, NSLineBreakByTruncatingTail);
+            [scanHintAttr drawWithRect:flipRect(drawX, curLeftY, footerLeftW, 17.0, totalH)
+                               options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+
+            CGFloat qrTopY = drawY + MAX(0.0, round((footerBlockH - qrBoxSize) * 0.5));
+            NSRect qrRect = flipRect(drawX + contentW - qrBoxSize, qrTopY, qrBoxSize, qrBoxSize, totalH);
+            drawQRCodeBadge(qrCgImage, qrRect);
+            CGImageRelease(qrCgImage);
+            qrCgImage = NULL;
+        } else {
+            if (metaAttr.length > 0) {
+                [metaAttr drawWithRect:flipRect(drawX, drawY, footerLeftW, metaH, totalH)
+                               options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+            }
+            if (footerSource.length > 0) {
+                NSAttributedString *srcAttr = makeStyledText(footerSource, 12.5, NSFontWeightMedium, rgbaHex(0x5E7291, 1.0), 0.0, NSLineBreakByTruncatingHead);
+                NSSize srcSz = [srcAttr size];
+                CGFloat sw = MIN(ceil(srcSz.width) + 2.0, 145.0);
+                [srcAttr drawWithRect:flipRect(drawX + contentW - sw, drawY + 0.5, sw, 18.0, totalH)
+                              options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+            }
         }
 
         [NSGraphicsContext restoreGraphicsState];
@@ -657,5 +759,30 @@ uint8_t *termx_macos_render_tweet_card_png(
 void termx_macos_free_buf(uint8_t *ptr) {
     if (ptr) {
         free(ptr);
+    }
+}
+
+char *termx_macos_decode_qr_from_png(const uint8_t *png_ptr, size_t png_len) {
+    if (!png_ptr || png_len == 0) return NULL;
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:png_ptr length:png_len];
+        CIImage *ciImg = [CIImage imageWithData:data];
+        if (!ciImg) return NULL;
+        CIDetector *detector = [CIDetector detectorOfType:CIDetectorTypeQRCode
+                                                  context:nil
+                                                  options:@{CIDetectorAccuracy: CIDetectorAccuracyHigh}];
+        NSArray<CIFeature *> *features = [detector featuresInImage:ciImg];
+        for (CIFeature *feat in features) {
+            if ([feat isKindOfClass:[CIQRCodeFeature class]]) {
+                NSString *msg = ((CIQRCodeFeature *)feat).messageString;
+                if (msg && msg.length > 0) {
+                    const char *utf8 = [msg UTF8String];
+                    if (utf8) {
+                        return strdup(utf8);
+                    }
+                }
+            }
+        }
+        return NULL;
     }
 }

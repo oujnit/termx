@@ -37,6 +37,7 @@ mod ffi {
         pub timestamp_text: *const c_char,
         pub stats_text: *const c_char,
         pub footer_source: *const c_char,
+        pub permalink_url: *const c_char,
     }
 
     unsafe extern "C" {
@@ -53,6 +54,11 @@ mod ffi {
             out_px_h: *mut u32,
         ) -> *mut u8;
         pub fn termx_macos_free_buf(ptr: *mut u8);
+        #[cfg(test)]
+        pub fn termx_macos_decode_qr_from_png(
+            png_ptr: *const u8,
+            png_len: usize,
+        ) -> *mut std::os::raw::c_char;
     }
 }
 
@@ -259,6 +265,8 @@ pub fn render_tweet_card_png(
     let c_ts = cstr_clean(&ts);
     let c_stats = cstr_clean(&stats);
     let c_footer = cstr_clean(&footer_src);
+    let permalink = tw.permalink();
+    let c_permalink = cstr_clean(&permalink);
 
     let mut media_ptrs: [*const c_char; 4] = [std::ptr::null(); 4];
     for (idx, item) in main_media_cstrs.iter().take(4).enumerate() {
@@ -295,6 +303,7 @@ pub fn render_tweet_card_png(
         timestamp_text: c_ts.as_ptr(),
         stats_text: c_stats.as_ptr(),
         footer_source: c_footer.as_ptr(),
+        permalink_url: c_permalink.as_ptr(),
     };
 
     let mut out_len = 0_usize;
@@ -455,6 +464,16 @@ mod tests {
         if let Some(out_path) = std::env::var_os("TERMX_CARD_TEST_OUT") {
             std::fs::write(out_path, &png).expect("write test card");
         }
+
+        // Verify embedded QR code scans back to the exact original tweet permalink URL
+        let decoded_url = unsafe {
+            let raw = ffi::termx_macos_decode_qr_from_png(png.as_ptr(), png.len());
+            assert!(!raw.is_null(), "CIDetector failed to detect QR code on rendered card");
+            let s = std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned();
+            ffi::termx_macos_free_buf(raw.cast::<u8>());
+            s
+        };
+        assert_eq!(decoded_url, "https://x.com/MoQiong_Black/status/12345");
 
         // Verify portrait image (420x600, aspect 1.428) expands card height proportionally without squashing
         let tmp_portrait = tempfile::Builder::new()
