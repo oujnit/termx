@@ -61,6 +61,7 @@ pub struct FeedView {
     pub bottom_cursor: Option<String>,
     pub loading: bool,
     pub loading_more: bool,
+    pub force_top_on_load: bool,
     pub selected: usize,
     pub scroll_top: usize,
     pub scroll_line_offset: u16,
@@ -133,7 +134,8 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("link", "复制当前选中帖子的 https://x.com/... 链接"),
     ("copy", "复制当前选中帖子的纯文本正文"),
     ("open", "在系统浏览器打开当前选中推文"),
-    ("refresh", "刷新当前信息流或评论串"),
+    ("refresh", "回到顶部并刷新当前主页流或评论串"),
+    ("home", "一键回到 For You 主页顶部并重新加载最新推荐流"),
     ("status", "查看 Chrome 桥接、登录账号与终端图形协议状态"),
     ("reload", "重新加载 config.lua 配置文件"),
     ("help", "打开快捷键与命令帮助"),
@@ -512,6 +514,7 @@ impl AppState {
                         feed: cur_feed,
                         cursor: None,
                         append: false,
+                        skip_cache: true,
                     });
                 }
             }
@@ -522,47 +525,65 @@ impl AppState {
                 profile,
                 append,
             } => {
-                let view = self.feed_views.entry(feed).or_default();
-                view.loading = false;
-                view.loading_more = false;
-                if profile.is_some() {
-                    view.profile = profile;
-                }
-                if bottom_cursor.is_some() || append {
-                    view.bottom_cursor = bottom_cursor;
-                }
-                if append {
-                    for mut tw in tweets {
-                        if let Some(existing) = view.tweets.iter_mut().find(|x| x.id == tw.id) {
-                            tw.preserve_richer_text_from(existing);
-                            *existing = tw;
+                let feed_title = feed.title();
+                let is_active_feed = *self.current_feed_kind() == feed;
+                let mut refreshed_count = None;
+                {
+                    let view = self.feed_views.entry(feed).or_default();
+                    let was_forced_refresh = view.force_top_on_load;
+                    view.loading = false;
+                    view.loading_more = false;
+                    view.force_top_on_load = false;
+                    if profile.is_some() {
+                        view.profile = profile;
+                    }
+                    if bottom_cursor.is_some() || append || was_forced_refresh {
+                        view.bottom_cursor = bottom_cursor;
+                    }
+                    if append {
+                        for mut tw in tweets {
+                            if let Some(existing) = view.tweets.iter_mut().find(|x| x.id == tw.id) {
+                                tw.preserve_richer_text_from(existing);
+                                *existing = tw;
+                            } else {
+                                view.tweets.push(tw);
+                            }
+                        }
+                    } else if !tweets.is_empty() || view.tweets.is_empty() {
+                        let prev_selected_id = if was_forced_refresh {
+                            None
                         } else {
-                            view.tweets.push(tw);
+                            view.tweets.get(view.selected).map(|t| t.id.clone())
+                        };
+                        let prev_map: HashMap<String, Tweet> = view
+                            .tweets
+                            .iter()
+                            .map(|t| (t.id.clone(), t.clone()))
+                            .collect();
+                        let mut merged = tweets;
+                        for tw in &mut merged {
+                            if let Some(old) = prev_map.get(&tw.id) {
+                                tw.preserve_richer_text_from(old);
+                            }
+                        }
+                        let loaded_len = merged.len();
+                        view.tweets = merged;
+                        if let Some(prev_id) = prev_selected_id
+                            && let Some(pos) = view.tweets.iter().position(|t| t.id == prev_id)
+                        {
+                            view.selected = pos;
+                        } else {
+                            view.selected = 0;
+                            view.scroll_top = 0;
+                            view.scroll_line_offset = 0;
+                        }
+                        if was_forced_refresh && is_active_feed {
+                            refreshed_count = Some(loaded_len);
                         }
                     }
-                } else if !tweets.is_empty() || view.tweets.is_empty() {
-                    let prev_selected_id = view.tweets.get(view.selected).map(|t| t.id.clone());
-                    let prev_map: HashMap<String, Tweet> = view
-                        .tweets
-                        .iter()
-                        .map(|t| (t.id.clone(), t.clone()))
-                        .collect();
-                    let mut merged = tweets;
-                    for tw in &mut merged {
-                        if let Some(old) = prev_map.get(&tw.id) {
-                            tw.preserve_richer_text_from(old);
-                        }
-                    }
-                    view.tweets = merged;
-                    if let Some(prev_id) = prev_selected_id
-                        && let Some(pos) = view.tweets.iter().position(|t| t.id == prev_id)
-                    {
-                        view.selected = pos;
-                    } else {
-                        view.selected = 0;
-                        view.scroll_top = 0;
-                        view.scroll_line_offset = 0;
-                    }
+                }
+                if let Some(cnt) = refreshed_count {
+                    self.set_status(format!("已刷新 {feed_title} · 加载 {cnt} 条最新推文"));
                 }
             }
             WorkerEvent::ThreadLoaded {
@@ -1118,6 +1139,9 @@ impl AppState {
                     return Vec::new();
                 }
                 if in_rect(self.timeline_rect) {
+                    if row == self.timeline_rect.y {
+                        return self.refresh_timeline_feed();
+                    }
                     if let Some((_, hit_idx)) = self
                         .timeline_expand_hitboxes
                         .iter()
@@ -1313,6 +1337,12 @@ impl AppState {
             }
             (_, Some(']')) => {
                 return self.cycle_feed(1);
+            }
+            (KeyCode::Fn(5), _) => {
+                return self.refresh_timeline_feed();
+            }
+            (_, Some('R')) => {
+                return self.refresh_active_view();
             }
             (_, Some('c')) => {
                 self.begin_new_post();
@@ -1881,8 +1911,13 @@ impl AppState {
             self.reload_requested = true;
             return Vec::new();
         }
-        if cmd == "refresh" {
+        if cmd == "refresh" || cmd == "r" {
             return self.refresh_active_view();
+        }
+        if cmd == "home" {
+            self.active_feed = 0;
+            self.sidebar_cursor = 0;
+            return self.refresh_timeline_feed();
         }
         if cmd == "post" {
             self.begin_new_post();
@@ -2031,10 +2066,18 @@ impl AppState {
     }
 
     fn activate_sidebar_selection(&mut self) -> Vec<BridgeCommand> {
+        let was_already_active = self.active_feed == self.sidebar_cursor;
         let kind = self.feeds[self.sidebar_cursor].clone();
         self.active_feed = self.sidebar_cursor;
         self.thread_stack.clear();
         self.set_content_focus(Focus::Timeline);
+        let has_tweets = self
+            .feed_views
+            .get(&kind)
+            .is_some_and(|v| !v.tweets.is_empty());
+        if was_already_active && has_tweets {
+            return self.refresh_timeline_feed();
+        }
         let view = self.feed_views.entry(kind.clone()).or_default();
         if view.tweets.is_empty() && !view.loading {
             view.loading = true;
@@ -2042,6 +2085,7 @@ impl AppState {
                 feed: kind,
                 cursor: None,
                 append: false,
+                skip_cache: false,
             }];
         }
         Vec::new()
@@ -2068,6 +2112,7 @@ impl AppState {
                 feed: kind,
                 cursor: None,
                 append: false,
+                skip_cache: false,
             }];
         }
         Vec::new()
@@ -2086,10 +2131,15 @@ impl AppState {
         self.set_content_focus(Focus::Timeline);
         let view = self.feed_views.entry(kind.clone()).or_default();
         view.loading = true;
+        view.force_top_on_load = true;
+        view.selected = 0;
+        view.scroll_top = 0;
+        view.scroll_line_offset = 0;
         vec![BridgeCommand::LoadFeed {
             feed: kind,
             cursor: None,
             append: false,
+            skip_cache: false,
         }]
     }
 
@@ -2210,6 +2260,7 @@ impl AppState {
                 feed: kind,
                 cursor: Some(cursor),
                 append: true,
+                skip_cache: true,
             }];
         }
         Vec::new()
@@ -2220,23 +2271,51 @@ impl AppState {
             && let Some(thread) = self.thread_stack.last_mut()
         {
             thread.loading = true;
+            thread.loading_more = false;
+            thread.selected = 0;
+            thread.scroll_top = 0;
+            thread.scroll_line_offset = 0;
             let focal_id = thread.focal_id.clone();
-            self.set_status("正在刷新评论串…");
+            self.set_status("正在刷新当前帖子最新评论…");
             return vec![BridgeCommand::LoadThread {
                 focal_id,
                 cursor: None,
                 append: false,
             }];
         }
+        self.refresh_timeline_feed()
+    }
+
+    fn refresh_timeline_feed(&mut self) -> Vec<BridgeCommand> {
+        self.thread_stack.clear();
+        self.set_content_focus(Focus::Timeline);
         let kind = self.current_feed_kind().clone();
         if let Some(view) = self.feed_views.get_mut(&kind) {
             view.loading = true;
+            view.loading_more = false;
+            view.force_top_on_load = true;
+            view.selected = 0;
+            view.scroll_top = 0;
+            view.scroll_line_offset = 0;
         }
-        self.set_status(format!("正在刷新 {}…", kind.title()));
+        if !self.bridge_connected {
+            self.set_status("当前未连接 Chrome 桥接，正在尝试自动重连…");
+            return vec![
+                BridgeCommand::Ping,
+                BridgeCommand::LoadFeed {
+                    feed: kind,
+                    cursor: None,
+                    append: false,
+                    skip_cache: true,
+                },
+            ];
+        }
+        self.set_status(format!("正在刷新 {}，重新加载最新推文…", kind.title()));
         vec![BridgeCommand::LoadFeed {
             feed: kind,
             cursor: None,
             append: false,
+            skip_cache: true,
         }]
     }
 

@@ -857,9 +857,15 @@ async fn worker_loop(
                             let _ = events.send(WorkerEvent::Error("尚未连接到 Chrome 桥接，请运行 `tx extension install` 并在 Chrome 加载插件".to_owned())).await;
                         }
                     }
-                    BridgeCommand::LoadFeed { feed, cursor, append } => {
-                        // Serve local cache first when opening a feed fresh
-                        if !append
+                    BridgeCommand::LoadFeed {
+                        feed,
+                        cursor,
+                        append,
+                        skip_cache,
+                    } => {
+                        // Serve local cache first only on initial cold open (never on explicit user refresh!)
+                        if !skip_cache
+                            && !append
                             && cursor.is_none()
                             && let Some(s) = &store
                             && let Ok(cached) = s.load_feed(&feed.storage_key(), 60).await
@@ -883,6 +889,8 @@ async fn worker_loop(
                             spawn_feed_rpc(c, feed, cursor, append, store.clone(), media_dir.clone(), events.clone()).await;
                         } else if append {
                             let _ = events.send(WorkerEvent::Error("当前处于离线状态，无法加载更多推文".to_owned())).await;
+                        } else if skip_cache {
+                            let _ = events.send(WorkerEvent::Error("当前未连接 Chrome 桥接，无法在线刷新最新推文".to_owned())).await;
                         }
                     }
                     BridgeCommand::LoadThread { focal_id, cursor, append } => {

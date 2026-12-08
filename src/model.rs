@@ -451,6 +451,7 @@ pub enum BridgeCommand {
         feed: FeedKind,
         cursor: Option<String>,
         append: bool,
+        skip_cache: bool,
     },
     LoadThread {
         focal_id: String,

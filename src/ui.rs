@@ -244,8 +244,13 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
         String::new()
     };
 
+    let top_title = if is_loading {
+        format!(" {} · {} 正在刷新… ", kind.title(), app.spinner_char())
+    } else {
+        format!(" {} · R 刷新 ", kind.title())
+    };
     let mut block = Block::new()
-        .title(format!(" {} ", kind.title()))
+        .title(top_title)
         .borders(Borders::ALL)
         .border_style(border_style);
     if !bottom_badge.is_empty() {
@@ -278,7 +283,7 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
         } else if !app.signed_in {
             "Chrome 中尚未登录 X · 请在 Chrome 打开 https://x.com 登录账号".to_owned()
         } else {
-            "当前列表暂无推文 · 按 Ctrl-R 刷新".to_owned()
+            "当前列表暂无推文 · 按 R 刷新".to_owned()
         };
         let y_mid = inner.y + inner.height / 2;
         frame.render_widget(
@@ -1170,7 +1175,7 @@ fn render_compose_box(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 
     if app.compose_input.is_empty() && !focused {
         let hint = if app.compose_media.is_empty() {
-            "Enter 详情评论 · z 展开 · l 点赞 · r 回复 · s 卡片截图 · p 复制图片 · Y 链接 · y 正文 · ? 帮助"
+            "Enter 详情 · R 刷新主页 · z 展开 · l 点赞 · r 回复 · s 卡片截图 · p 复制图片 · Y 链接 · ? 帮助"
         } else {
             "草稿含待发图片 · 按 i 进入编辑框并按 Enter 直接发出"
         };
