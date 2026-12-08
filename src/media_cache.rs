@@ -31,6 +31,12 @@ pub fn prepare_sync(root: &Path) -> Result<PathBuf> {
 }
 
 #[must_use]
+pub fn is_avatar_url(url: &str) -> bool {
+    url.contains("pbs.twimg.com/profile_images/")
+        || url.contains("abs.twimg.com/sticky/default_profile_images/")
+}
+
+#[must_use]
 pub fn deterministic_filename(url: &str, mime: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(url.as_bytes());
@@ -39,6 +45,9 @@ pub fn deterministic_filename(url: &str, mime: Option<&str>) -> String {
     for byte in digest {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{byte:02x}");
+    }
+    if is_avatar_url(url) {
+        return format!("{hex}.png");
     }
     let ext = match mime {
         Some(m) if m.contains("png") => "png",
@@ -86,11 +95,17 @@ pub async fn store_bytes(
         if target.is_file() {
             return Ok(target);
         }
+        let write_payload = if is_avatar_url(&url) {
+            render_circular_avatar_png(&bytes).unwrap_or(bytes)
+        } else {
+            bytes
+        };
         let temp = tempfile::Builder::new()
             .prefix(".tx-media-")
             .suffix(".part")
             .tempfile_in(&directory)?;
-        std::fs::write(temp.path(), &bytes)?;
+        std::fs::write(temp.path(), &write_payload)?;
+        drop(write_payload);
         let temp_path = temp.into_temp_path();
         match temp_path.persist_noclobber(&target) {
             Ok(()) => {
@@ -102,6 +117,54 @@ pub async fn store_bytes(
         }
     })
     .await?
+}
+
+/// Decodes an avatar once on disk-write, bounds it to <=160x160, applies a smooth 1.5px
+/// anti-aliased circular alpha mask, and encodes a tiny (~12 KiB) transparent PNG.
+/// All pixel buffers are dropped immediately so zero decoded avatar bytes remain in RAM.
+fn render_circular_avatar_png(raw: &[u8]) -> Result<Vec<u8>> {
+    const MAX_AVATAR_DIM: u32 = 160;
+    let decoded = image::load_from_memory(raw).context("decode avatar")?;
+    let mut rgba = decoded.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        bail!("empty avatar");
+    }
+    if w != h {
+        let side = w.min(h);
+        let x0 = (w - side) / 2;
+        let y0 = (h - side) / 2;
+        rgba = image::imageops::crop_imm(&rgba, x0, y0, side, side).to_image();
+    }
+    if rgba.width() > MAX_AVATAR_DIM {
+        rgba = image::imageops::resize(
+            &rgba,
+            MAX_AVATAR_DIM,
+            MAX_AVATAR_DIM,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+
+    let side = rgba.width();
+    let center = side as f32 * 0.5;
+    let radius = center - 0.5;
+    for (x, y, px) in rgba.enumerate_pixels_mut() {
+        let dx = (x as f32 + 0.5) - center;
+        let dy = (y as f32 + 0.5) - center;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist >= radius + 0.75 {
+            px.0[3] = 0;
+        } else if dist > radius - 0.75 {
+            let coverage = ((radius + 0.75 - dist) / 1.5).clamp(0.0, 1.0);
+            px.0[3] = ((px.0[3] as f32) * coverage).round() as u8;
+        }
+    }
+
+    let mut out = Vec::with_capacity(16 * 1024);
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .context("encode circular avatar png")?;
+    Ok(out)
 }
 
 fn is_partial(path: &Path) -> bool {

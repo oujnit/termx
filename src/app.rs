@@ -2999,21 +2999,24 @@ impl AppState {
         }
 
         let mut missing_urls = Vec::new();
-        for m in tw.media.iter().take(4) {
-            if !m.url.is_empty()
-                && !self.media_paths.contains_key(&m.url)
-                && !self.media_failures.contains_key(&m.url)
+        let mut push_missing = |u: &str| {
+            if !u.is_empty()
+                && !self.media_paths.contains_key(u)
+                && !self.media_failures.contains_key(u)
+                && !missing_urls.iter().any(|existing| existing == u)
             {
-                missing_urls.push(m.url.clone());
+                missing_urls.push(u.to_owned());
             }
+        };
+        push_missing(&tw.author_avatar_url);
+        for m in tw.media.iter().take(4) {
+            push_missing(&m.url);
         }
-        if let Some(q) = &tw.quoted
-            && let Some(qm) = q.media.first()
-            && !qm.url.is_empty()
-            && !self.media_paths.contains_key(&qm.url)
-            && !self.media_failures.contains_key(&qm.url)
-        {
-            missing_urls.push(qm.url.clone());
+        if let Some(q) = &tw.quoted {
+            push_missing(&q.author_avatar_url);
+            if let Some(qm) = q.media.first() {
+                push_missing(&qm.url);
+            }
         }
 
         if self.bridge_connected && !missing_urls.is_empty() {

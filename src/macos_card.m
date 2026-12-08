@@ -12,6 +12,7 @@ typedef struct {
     const char *author_name;
     const char *author_handle;
     bool author_verified;
+    const char *author_avatar_path;
     const char *translation_label;
     const char *body_text;
     bool is_translation;
@@ -21,6 +22,7 @@ typedef struct {
     const char *quoted_author_name;
     const char *quoted_author_handle;
     bool quoted_verified;
+    const char *quoted_avatar_path;
     const char *quoted_translation_label;
     const char *quoted_body_text;
     bool quoted_is_translation;
@@ -140,6 +142,37 @@ static void drawImageRounded(
     borderPath.lineWidth = 0.8;
     [rgbaHex(0xFFFFFF, 0.10) setStroke];
     [borderPath stroke];
+}
+
+static void drawCircularAvatar(NSBitmapImageRep *rep, NSRect ovalRect) {
+    if (!rep || rep.pixelsWide <= 0 || rep.pixelsHigh <= 0) return;
+    [NSGraphicsContext saveGraphicsState];
+    NSBezierPath *clipCircle = [NSBezierPath bezierPathWithOvalInRect:ovalRect];
+    [rgbaHex(0x1E293B, 1.0) setFill];
+    [clipCircle fill];
+    [clipCircle addClip];
+
+    [[NSGraphicsContext currentContext] setImageInterpolation:NSImageInterpolationHigh];
+    CGFloat srcW = (CGFloat)rep.pixelsWide;
+    CGFloat srcH = (CGFloat)rep.pixelsHigh;
+    NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(srcW, srcH)];
+    [img addRepresentation:rep];
+
+    CGFloat scale = MAX(ovalRect.size.width / srcW, ovalRect.size.height / srcH);
+    CGFloat cropW = ovalRect.size.width / scale;
+    CGFloat cropH = ovalRect.size.height / scale;
+    CGFloat cropX = (srcW - cropW) * 0.5;
+    CGFloat cropY = (srcH - cropH) * 0.5;
+    [img drawInRect:ovalRect
+           fromRect:NSMakeRect(cropX, cropY, cropW, cropH)
+          operation:NSCompositingOperationSourceOver
+           fraction:1.0];
+    [NSGraphicsContext restoreGraphicsState];
+
+    NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(ovalRect, 0.4, 0.4)];
+    ring.lineWidth = 0.9;
+    [rgbaHex(0xFFFFFF, 0.16) setStroke];
+    [ring stroke];
 }
 
 static void drawVerifiedBadge(CGFloat x, CGFloat topY, CGFloat size, CGFloat totalH) {
@@ -427,24 +460,29 @@ uint8_t *termx_macos_render_tweet_card_png(
             drawY += replyH + 6.0;
         }
 
-        // 3. Author Avatar Circle + Initial Grapheme
+        // 3. Author Avatar Circle (real avatar if available, else initial gradient)
         NSRect avatarRect = flipRect(drawX, drawY + 1.0, 44.0, 44.0, totalH);
-        NSBezierPath *avatarCircle = [NSBezierPath bezierPathWithOvalInRect:avatarRect];
-        NSGradient *avatarGrad = [[NSGradient alloc] initWithStartingColor:rgbaHex(0x2563EB, 1.0)
-                                                               endingColor:rgbaHex(0x0EA5E9, 1.0)];
-        [avatarGrad drawInBezierPath:avatarCircle angle:-45.0];
+        NSBitmapImageRep *authorAvatarRep = loadBitmapRep(nsStr(spec->author_avatar_path));
+        if (authorAvatarRep) {
+            drawCircularAvatar(authorAvatarRep, avatarRect);
+        } else {
+            NSBezierPath *avatarCircle = [NSBezierPath bezierPathWithOvalInRect:avatarRect];
+            NSGradient *avatarGrad = [[NSGradient alloc] initWithStartingColor:rgbaHex(0x2563EB, 1.0)
+                                                                   endingColor:rgbaHex(0x0EA5E9, 1.0)];
+            [avatarGrad drawInBezierPath:avatarCircle angle:-45.0];
 
-        NSRange firstCluster = [authorName rangeOfComposedCharacterSequenceAtIndex:0];
-        NSString *initial = [[authorName substringWithRange:firstCluster] uppercaseString];
-        NSAttributedString *initAttr = makeStyledText(initial, 19.0, NSFontWeightBold, [NSColor whiteColor], 0.0, NSLineBreakByClipping);
-        NSSize initSize = [initAttr size];
-        NSRect initRect = NSMakeRect(
-            avatarRect.origin.x + (44.0 - initSize.width) * 0.5,
-            avatarRect.origin.y + (44.0 - initSize.height) * 0.5,
-            initSize.width + 2.0,
-            initSize.height + 2.0
-        );
-        [initAttr drawInRect:initRect];
+            NSRange firstCluster = [authorName rangeOfComposedCharacterSequenceAtIndex:0];
+            NSString *initial = [[authorName substringWithRange:firstCluster] uppercaseString];
+            NSAttributedString *initAttr = makeStyledText(initial, 19.0, NSFontWeightBold, [NSColor whiteColor], 0.0, NSLineBreakByClipping);
+            NSSize initSize = [initAttr size];
+            NSRect initRect = NSMakeRect(
+                avatarRect.origin.x + (44.0 - initSize.width) * 0.5,
+                avatarRect.origin.y + (44.0 - initSize.height) * 0.5,
+                initSize.width + 2.0,
+                initSize.height + 2.0
+            );
+            [initAttr drawInRect:initRect];
+        }
 
         // Author Display Name + Verified Badge + Handle + X Brand Mark
         CGFloat nameX = drawX + 56.0;
@@ -508,14 +546,21 @@ uint8_t *termx_macos_render_tweet_card_png(
             NSString *qName = nsStr(spec->quoted_author_name);
             if (qName.length == 0) qName = @"Unknown";
             NSString *qHandle = nsStr(spec->quoted_author_handle);
+            NSBitmapImageRep *qAvatarRep = loadBitmapRep(nsStr(spec->quoted_avatar_path));
+
+            CGFloat qTextX = qX;
+            if (qAvatarRep) {
+                drawCircularAvatar(qAvatarRep, flipRect(qX, qY, 20.0, 20.0, totalH));
+                qTextX += 26.0;
+            }
 
             NSAttributedString *qNameAttr = makeStyledText(qName, 14.5, NSFontWeightSemibold, rgbaHex(0xF1F5F9, 1.0), 0.0, NSLineBreakByTruncatingTail);
             NSSize qNameSz = [qNameAttr size];
-            CGFloat qNameW = MIN(ceil(qNameSz.width) + 2.0, qInnerW * 0.6);
-            [qNameAttr drawWithRect:flipRect(qX, qY, qNameW, 20.0, totalH)
+            CGFloat qNameW = MIN(ceil(qNameSz.width) + 2.0, qInnerW * 0.58);
+            [qNameAttr drawWithRect:flipRect(qTextX, qY, qNameW, 20.0, totalH)
                             options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
 
-            CGFloat qHandleX = qX + qNameW + 4.0;
+            CGFloat qHandleX = qTextX + qNameW + 4.0;
             if (spec->quoted_verified) {
                 drawVerifiedBadge(qHandleX, qY + 2.5, 14.0, totalH);
                 qHandleX += 18.0;

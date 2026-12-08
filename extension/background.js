@@ -475,11 +475,20 @@ function extractUser(userNode) {
   const name = core.name || legacy.name || handle || "Unknown";
   const id = String(u.rest_id || u.id_str || legacy.id_str || "");
   if (!id && !handle) return null;
+  let avatarUrl =
+    u.avatar?.image_url ||
+    legacy.profile_image_url_https ||
+    legacy.profile_image_url ||
+    "";
+  if (typeof avatarUrl === "string" && avatarUrl.includes("_normal.")) {
+    avatarUrl = avatarUrl.replace("_normal.", "_200x200.");
+  }
   return {
     id,
     handle,
     name: decodeHtmlEntities(name),
     verified: Boolean(u.is_blue_verified || legacy.verified),
+    avatar_url: avatarUrl,
     bio: decodeHtmlEntities(legacy.description || ""),
     followers_count: Number(legacy.followers_count || 0),
     following_count: Number(legacy.friends_count || 0),
@@ -557,6 +566,7 @@ function parseTweetObject(rawNode, retweetDepth = 0, quoteDepth = 0) {
     handle: "unknown",
     name: "Unknown",
     verified: false,
+    avatar_url: "",
   };
 
   const noteResult = unwrapResult(tweet.note_tweet?.note_tweet_results);
@@ -678,6 +688,7 @@ function parseTweetObject(rawNode, retweetDepth = 0, quoteDepth = 0) {
     author_name: author.name,
     author_handle: author.handle,
     author_verified: author.verified,
+    author_avatar_url: author.avatar_url || "",
     created_at: legacy.created_at || "",
     lang: String(legacy.lang || ""),
     text: cleanedText,

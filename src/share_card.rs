@@ -19,6 +19,7 @@ mod ffi {
         pub author_name: *const c_char,
         pub author_handle: *const c_char,
         pub author_verified: bool,
+        pub author_avatar_path: *const c_char,
         pub translation_label: *const c_char,
         pub body_text: *const c_char,
         pub is_translation: bool,
@@ -28,6 +29,7 @@ mod ffi {
         pub quoted_author_name: *const c_char,
         pub quoted_author_handle: *const c_char,
         pub quoted_verified: bool,
+        pub quoted_avatar_path: *const c_char,
         pub quoted_translation_label: *const c_char,
         pub quoted_body_text: *const c_char,
         pub quoted_is_translation: bool,
@@ -188,6 +190,11 @@ pub fn render_tweet_card_png(
             main_media_cstrs.push(c);
         }
     }
+    let c_author_avatar = if tw.author_avatar_url.is_empty() {
+        None
+    } else {
+        resolve_readable_path(&tw.author_avatar_url)
+    };
 
     let c_reposted = cstr_clean(
         &tw.reposted_by
@@ -213,6 +220,7 @@ pub fn render_tweet_card_png(
     let mut c_q_tr_label = CString::default();
     let mut c_q_body = CString::default();
     let mut q_is_tr = false;
+    let mut c_q_avatar: Option<CString> = None;
     let mut c_q_media: Option<CString> = None;
 
     if let Some(q) = &tw.quoted {
@@ -220,6 +228,9 @@ pub fn render_tweet_card_png(
         c_q_name = cstr_clean(&sanitize_terminal_line(&q.author_name));
         c_q_handle = cstr_clean(&sanitize_terminal_line(&q.author_handle));
         q_verified = q.author_verified;
+        if !q.author_avatar_url.is_empty() {
+            c_q_avatar = resolve_readable_path(&q.author_avatar_url);
+        }
         q_is_tr = show_quote_translation
             && q.translation
                 .as_ref()
@@ -260,6 +271,9 @@ pub fn render_tweet_card_png(
         author_name: c_author_name.as_ptr(),
         author_handle: c_author_handle.as_ptr(),
         author_verified: tw.author_verified,
+        author_avatar_path: c_author_avatar
+            .as_ref()
+            .map_or(std::ptr::null(), |c| c.as_ptr()),
         translation_label: c_tr_label.as_ptr(),
         body_text: c_body.as_ptr(),
         is_translation: use_main_tr,
@@ -269,6 +283,9 @@ pub fn render_tweet_card_png(
         quoted_author_name: c_q_name.as_ptr(),
         quoted_author_handle: c_q_handle.as_ptr(),
         quoted_verified: q_verified,
+        quoted_avatar_path: c_q_avatar
+            .as_ref()
+            .map_or(std::ptr::null(), |c| c.as_ptr()),
         quoted_translation_label: c_q_tr_label.as_ptr(),
         quoted_body_text: c_q_body.as_ptr(),
         quoted_is_translation: q_is_tr,
@@ -384,14 +401,17 @@ mod tests {
         sample.save(tmp_img.path()).expect("save sample image");
 
         let media_url = "https://pbs.twimg.com/media/sample.png".to_owned();
+        let avatar_url = "https://pbs.twimg.com/profile_images/1/avatar_200x200.png".to_owned();
         let mut media_paths = BTreeMap::new();
         media_paths.insert(media_url.clone(), tmp_img.path().to_path_buf());
+        media_paths.insert(avatar_url.clone(), tmp_img.path().to_path_buf());
 
         let quoted = Tweet {
             id: "9988".to_owned(),
             author_name: "Andrej Karpathy".to_owned(),
             author_handle: "karpathy".to_owned(),
             author_verified: true,
+            author_avatar_url: avatar_url.clone(),
             lang: "en".to_owned(),
             text: "Software is changing again.".to_owned(),
             translation: Some("软件开发的形态正在再次发生深刻变革。".to_owned()),
@@ -404,6 +424,7 @@ mod tests {
             author_name: "墨穷🇨🇳".to_owned(),
             author_handle: "MoQiong_Black".to_owned(),
             author_verified: true,
+            author_avatar_url: avatar_url,
             created_at: "Mon Dec 07 14:30:12 +0000 2026".to_owned(),
             lang: "ja".to_owned(),
             text: "ターミナルから直接高品質なカードを共有できるようになりました。".to_owned(),

@@ -267,7 +267,22 @@ fn render_feed_pane(frame: &mut Frame<'_>, area: Rect, app: &mut AppState, emit_
     }
 
     if let Some(prof) = &profile_header {
-        let header_h = render_profile_banner(frame, inner, prof);
+        let fallback_av = tweets
+            .first()
+            .filter(|t| t.author_handle.eq_ignore_ascii_case(&prof.handle))
+            .map_or("", |t| t.author_avatar_url.as_str());
+        let mut prof_av_slot = None;
+        let header_h = render_profile_banner(
+            frame,
+            inner,
+            prof,
+            fallback_av,
+            app.config.messages.images.inline(),
+            &mut prof_av_slot,
+        );
+        if emit_media && let Some(slot) = prof_av_slot {
+            app.media_slots.push(slot);
+        }
         inner.y = inner.y.saturating_add(header_h);
         inner.height = inner.height.saturating_sub(header_h);
         if inner.height < 2 {
@@ -603,6 +618,31 @@ fn render_tweet_list(
             row_y += 1;
         }
 
+        if let Some((av_url, av_start)) = &card.focal_avatar {
+            let av_w = 4_u16;
+            let av_h = 2_u16;
+            let av_end = av_start.saturating_add(av_h);
+            if skip_top < av_end {
+                let av_skip = skip_top.saturating_sub(*av_start);
+                let vis_row_off = av_start.saturating_sub(skip_top);
+                let av_y = cursor_y.saturating_add(vis_row_off);
+                if av_y < bottom_y && inner.width > 6 {
+                    let vis_h = (av_h - av_skip).min(bottom_y.saturating_sub(av_y));
+                    media_slots.push(MediaSlot {
+                        source: MediaSource::Url(av_url.clone()),
+                        viewport: Rect::new(
+                            inner.x.saturating_add(2),
+                            av_y,
+                            av_w.min(inner.width.saturating_sub(3)),
+                            vis_h,
+                        ),
+                        offset: -i16::try_from(av_skip).unwrap_or(0),
+                        size: Size::new(av_w, av_h),
+                    });
+                }
+            }
+        }
+
         if let Some((img_url, img_w, img_h)) = &card.inline_media {
             if skip >= *img_h {
                 skip -= *img_h;
@@ -658,43 +698,109 @@ fn render_tweet_list(
     }
 }
 
-fn render_profile_banner(frame: &mut Frame<'_>, area: Rect, prof: &UserProfile) -> u16 {
+fn render_profile_banner(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    prof: &UserProfile,
+    fallback_avatar: &str,
+    inline_images: bool,
+    avatar_slot: &mut Option<MediaSlot>,
+) -> u16 {
+    let av_url = if !prof.avatar_url.is_empty() {
+        prof.avatar_url.as_str()
+    } else {
+        fallback_avatar
+    };
+    let show_avatar = inline_images && !av_url.is_empty() && area.width >= 26 && area.height >= 4;
+    let pad = if show_avatar { "        " } else { " " };
+    let text_w = usize::from(area.width.saturating_sub(if show_avatar { 9 } else { 2 })).max(10);
+
     let mut lines = Vec::new();
     let badge = if prof.verified { " ✓" } else { "" };
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!(" {} ", sanitize_terminal_line(&prof.name)),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("@{}{badge}  ", prof.handle),
-            Style::default().fg(ACCENT),
-        ),
-        Span::styled(
-            format!(
-                "关注 {} · 粉丝 {}",
-                format_compact_count(prof.following_count),
-                format_compact_count(prof.followers_count)
+
+    if show_avatar {
+        lines.push(Line::from(vec![
+            Span::raw(pad),
+            Span::styled(
+                sanitize_terminal_line(&prof.name),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Style::default().fg(MUTED),
-        ),
-    ]));
-    if !prof.bio.trim().is_empty() {
-        for wrapped in wrap_cells(
-            &sanitize_terminal_line(&prof.bio),
-            usize::from(area.width.saturating_sub(2)).max(10),
-        )
-        .into_iter()
-        .take(2)
-        {
-            lines.push(Line::from(Span::styled(
-                format!(" {wrapped}"),
-                Style::default().fg(Color::Gray),
-            )));
+            Span::styled(
+                format!(" @{}{badge}", prof.handle),
+                Style::default().fg(ACCENT),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::raw(pad),
+            Span::styled(
+                format!(
+                    "关注 {} · 粉丝 {}",
+                    format_compact_count(prof.following_count),
+                    format_compact_count(prof.followers_count)
+                ),
+                Style::default().fg(MUTED),
+            ),
+        ]));
+        let bio_rows: Vec<String> = if prof.bio.trim().is_empty() {
+            Vec::new()
+        } else {
+            wrap_cells(&sanitize_terminal_line(&prof.bio), text_w)
+                .into_iter()
+                .take(2)
+                .collect()
+        };
+        if bio_rows.is_empty() {
+            lines.push(Line::from(Span::raw(pad)));
+        } else {
+            for wrapped in bio_rows {
+                lines.push(Line::from(Span::styled(
+                    format!("{pad}{wrapped}"),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+        }
+        *avatar_slot = Some(MediaSlot {
+            source: MediaSource::Url(av_url.to_owned()),
+            viewport: Rect::new(area.x.saturating_add(1), area.y, 6, 3),
+            offset: 0,
+            size: Size::new(6, 3),
+        });
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} ", sanitize_terminal_line(&prof.name)),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("@{}{badge}  ", prof.handle),
+                Style::default().fg(ACCENT),
+            ),
+            Span::styled(
+                format!(
+                    "关注 {} · 粉丝 {}",
+                    format_compact_count(prof.following_count),
+                    format_compact_count(prof.followers_count)
+                ),
+                Style::default().fg(MUTED),
+            ),
+        ]));
+        if !prof.bio.trim().is_empty() {
+            for wrapped in wrap_cells(&sanitize_terminal_line(&prof.bio), text_w)
+                .into_iter()
+                .take(2)
+            {
+                lines.push(Line::from(Span::styled(
+                    format!(" {wrapped}"),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
         }
     }
+
     lines.push(Line::from(Span::styled(
         "─".repeat(usize::from(area.width)),
         Style::default().fg(MUTED),
@@ -709,6 +815,7 @@ fn render_profile_banner(frame: &mut Frame<'_>, area: Rect, prof: &UserProfile) 
 
 struct PreparedCard {
     top_lines: Vec<Line<'static>>,
+    focal_avatar: Option<(String, u16)>,
     quote_line_span: Option<(u16, u16)>,
     expand_line_span: Option<(u16, u16)>,
     inline_media: Option<(String, u16, u16)>,
@@ -812,27 +919,65 @@ fn prepare_card(
 
     let rel_time = tw.relative_time();
     let verified = if tw.author_verified { " ✓" } else { "" };
-    top_lines.push(Line::from(vec![
-        Span::styled(marker.to_owned(), marker_style),
-        Span::styled(
-            sanitize_terminal_line(&tw.author_name),
-            Style::default()
-                .fg(if selected { Color::White } else { Color::Reset })
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(" @{}{verified}", sanitize_terminal_line(&tw.author_handle)),
-            Style::default().fg(ACCENT),
-        ),
-        Span::styled(
-            if rel_time.is_empty() {
-                String::new()
-            } else {
-                format!(" · {rel_time}")
-            },
-            Style::default().fg(MUTED),
-        ),
-    ]));
+    let mut focal_avatar = None;
+    let show_focal_avatar = inline_images
+        && role == ThreadRole::FocalPost
+        && !tw.author_avatar_url.is_empty()
+        && width >= 26;
+
+    if show_focal_avatar {
+        let av_start = u16::try_from(top_lines.len()).unwrap_or(0);
+        top_lines.push(Line::from(vec![
+            Span::styled(marker.to_owned(), marker_style),
+            Span::raw("     "),
+            Span::styled(
+                sanitize_terminal_line(&tw.author_name),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(verified.to_owned(), Style::default().fg(ACCENT)),
+        ]));
+        top_lines.push(Line::from(vec![
+            Span::styled(marker.to_owned(), marker_style),
+            Span::raw("     "),
+            Span::styled(
+                format!("@{}", sanitize_terminal_line(&tw.author_handle)),
+                Style::default().fg(ACCENT),
+            ),
+            Span::styled(
+                if rel_time.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {rel_time}")
+                },
+                Style::default().fg(MUTED),
+            ),
+        ]));
+        focal_avatar = Some((tw.author_avatar_url.clone(), av_start));
+    } else {
+        top_lines.push(Line::from(vec![
+            Span::styled(marker.to_owned(), marker_style),
+            Span::styled(
+                sanitize_terminal_line(&tw.author_name),
+                Style::default()
+                    .fg(if selected { Color::White } else { Color::Reset })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" @{}{verified}", sanitize_terminal_line(&tw.author_handle)),
+                Style::default().fg(ACCENT),
+            ),
+            Span::styled(
+                if rel_time.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {rel_time}")
+                },
+                Style::default().fg(MUTED),
+            ),
+        ]));
+    }
 
     let shown_main_translation = !hidden_translations.contains(&tw.id)
         && tw
@@ -1085,6 +1230,7 @@ fn prepare_card(
 
     PreparedCard {
         top_lines,
+        focal_avatar,
         quote_line_span,
         expand_line_span,
         inline_media,

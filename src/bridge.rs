@@ -19,7 +19,7 @@ use crate::model::{BridgeCommand, FeedKind, Tweet, UserProfile, Viewer, WorkerEv
 use crate::store::Store;
 
 pub const EXTENSION_ID: &str = "gjcgohbobigfnbjbgcdihndfcdnjonoj";
-pub const EXPECTED_EXTENSION_VERSION: &str = "0.4.5";
+pub const EXPECTED_EXTENSION_VERSION: &str = "0.4.6";
 pub const HOST_NAME: &str = "dev.termx.bridge";
 pub const DEFAULT_BRIDGE_PORT: u16 = 17472;
 
@@ -1395,6 +1395,12 @@ fn collect_cached_media(
     out: &mut Vec<(String, PathBuf)>,
 ) {
     for tw in tweets {
+        if !tw.author_avatar_url.is_empty()
+            && seen.insert(tw.author_avatar_url.clone())
+            && let Some(p) = media_cache::lookup_existing(media_dir, &tw.author_avatar_url)
+        {
+            out.push((tw.author_avatar_url.clone(), p));
+        }
         for m in &tw.media {
             if !m.url.is_empty()
                 && seen.insert(m.url.clone())
@@ -1404,6 +1410,12 @@ fn collect_cached_media(
             }
         }
         if let Some(q) = &tw.quoted {
+            if !q.author_avatar_url.is_empty()
+                && seen.insert(q.author_avatar_url.clone())
+                && let Some(p) = media_cache::lookup_existing(media_dir, &q.author_avatar_url)
+            {
+                out.push((q.author_avatar_url.clone(), p));
+            }
             for m in &q.media {
                 if !m.url.is_empty()
                     && seen.insert(m.url.clone())

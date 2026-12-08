@@ -25,6 +25,8 @@ pub struct UserProfile {
     #[serde(default)]
     pub verified: bool,
     #[serde(default)]
+    pub avatar_url: String,
+    #[serde(default)]
     pub bio: String,
     #[serde(default)]
     pub followers_count: u64,
@@ -59,6 +61,8 @@ pub struct Tweet {
     pub author_handle: String,
     #[serde(default)]
     pub author_verified: bool,
+    #[serde(default)]
+    pub author_avatar_url: String,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -194,6 +198,10 @@ impl Tweet {
 
     pub fn upgrade_from_fuller(&mut self, incoming: &Self) -> bool {
         let mut changed = false;
+        if self.author_avatar_url.is_empty() && !incoming.author_avatar_url.is_empty() {
+            self.author_avatar_url = incoming.author_avatar_url.clone();
+            changed = true;
+        }
         let cur_len = self.text.chars().count();
         let new_len = incoming.text.chars().count();
         if new_len > cur_len || (self.is_truncated && !incoming.is_truncated && new_len > 0) {
@@ -235,6 +243,9 @@ impl Tweet {
     }
 
     pub fn preserve_richer_text_from(&mut self, existing: &Self) {
+        if self.author_avatar_url.is_empty() && !existing.author_avatar_url.is_empty() {
+            self.author_avatar_url = existing.author_avatar_url.clone();
+        }
         if !existing.is_truncated && existing.text.chars().count() > self.text.chars().count() {
             self.text = existing.text.clone();
             self.is_truncated = false;
