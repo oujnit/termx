@@ -837,25 +837,17 @@ fn prepare_card(
 
     if shown_main_translation && let Some(tr) = &tw.translation {
         let clean_tr = crate::model::sanitize_terminal_text(tr);
-        let tag = match tw.translation_source.as_deref() {
-            Some("Grok") => "Grok译",
-            _ => "译",
-        };
-        let prefix_first = format!("{tag}: ");
-        let prefix_width = prefix_first.width();
-        let pad_next = " ".repeat(prefix_width);
-        let tr_rows = wrap_cells(&clean_tr, text_width.saturating_sub(prefix_width).max(12));
+        let tr_label = tw.translation_label();
+        let tr_rows = wrap_cells(&clean_tr, text_width.max(12));
         total_main_lines = tr_rows.len();
         hidden_main_lines = total_main_lines.saturating_sub(max_main_lines);
-        for (i, row) in tr_rows.into_iter().take(max_main_lines).enumerate() {
-            let prefix = if i == 0 {
-                prefix_first.clone()
-            } else {
-                pad_next.clone()
-            };
+        top_lines.push(Line::from(vec![
+            Span::styled(marker.to_owned(), marker_style),
+            Span::styled(tr_label, Style::default().fg(MUTED)),
+        ]));
+        for row in tr_rows.into_iter().take(max_main_lines) {
             top_lines.push(Line::from(vec![
                 Span::styled(marker.to_owned(), marker_style),
-                Span::styled(prefix, Style::default().fg(MUTED)),
                 Span::styled(row, Style::default().fg(TRANSLATION_COLOR)),
             ]));
         }
@@ -926,25 +918,18 @@ fn prepare_card(
         let hidden_quote_lines;
         if shown_quote_translation && let Some(q_tr) = &q.translation {
             let clean_qtr = crate::model::sanitize_terminal_text(q_tr);
-            let q_tag = match q.translation_source.as_deref() {
-                Some("Grok") => "Grok译",
-                _ => "译",
-            };
-            let q_first = format!("│ {q_tag}: ");
-            let q_pw = q_first.width();
-            let q_next = format!("│ {}", " ".repeat(q_pw.saturating_sub(2)));
-            let q_rows = wrap_cells(&clean_qtr, text_width.saturating_sub(q_pw).max(12));
+            let q_label = q.translation_label();
+            let q_rows = wrap_cells(&clean_qtr, text_width.saturating_sub(3).max(12));
             total_quote_lines = q_rows.len();
             hidden_quote_lines = total_quote_lines.saturating_sub(max_quote_lines);
-            for (i, q_row) in q_rows.into_iter().take(max_quote_lines).enumerate() {
-                let prefix = if i == 0 {
-                    q_first.clone()
-                } else {
-                    q_next.clone()
-                };
+            top_lines.push(Line::from(vec![
+                Span::styled(marker.to_owned(), marker_style),
+                Span::styled(format!("│ {q_label}"), Style::default().fg(MUTED)),
+            ]));
+            for q_row in q_rows.into_iter().take(max_quote_lines) {
                 top_lines.push(Line::from(vec![
                     Span::styled(marker.to_owned(), marker_style),
-                    Span::styled(prefix, Style::default().fg(MUTED)),
+                    Span::styled("│ ", Style::default().fg(MUTED)),
                     Span::styled(q_row, Style::default().fg(TRANSLATION_COLOR)),
                 ]));
             }
@@ -1021,10 +1006,12 @@ fn prepare_card(
     let mut inline_media = None;
     if let Some(m) = primary_media {
         let badge = match m.kind.as_str() {
-            "video" => format!("🎬 视频 · 共 {media_count} 项 · v IINA硬解播放 · o 封面"),
-            "gif" => "🎞 GIF 动图 · v IINA循环播放 · o 预览".to_owned(),
-            _ if media_count > 1 => format!("🖼 共 {media_count} 张图片 · o 翻页预览 · O Finder"),
-            _ => "🖼 图片 · o 放大 · O Finder".to_owned(),
+            "video" => format!("🎬 视频 · 共 {media_count} 项 · v IINA硬解播放 · o 封面 · p 复制封面"),
+            "gif" => "🎞 GIF 动图 · v IINA循环播放 · o 预览 · p 复制".to_owned(),
+            _ if media_count > 1 => {
+                format!("🖼 共 {media_count} 张图片 · o 翻页预览 · p 复制图片 · O Finder")
+            }
+            _ => "🖼 图片 · o 放大 · p 复制图片 · O Finder".to_owned(),
         };
         top_lines.push(Line::from(vec![
             Span::styled(marker.to_owned(), marker_style),
@@ -1183,7 +1170,7 @@ fn render_compose_box(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 
     if app.compose_input.is_empty() && !focused {
         let hint = if app.compose_media.is_empty() {
-            "Enter 详情评论 · z 展开全文 · l 点赞 · r 回复 · Y 复制链接 · y 复制正文 · v 视频 · ? 帮助"
+            "Enter 详情评论 · z 展开 · l 点赞 · r 回复 · s 卡片截图 · p 复制图片 · Y 链接 · y 正文 · ? 帮助"
         } else {
             "草稿含待发图片 · 按 i 进入编辑框并按 Enter 直接发出"
         };
@@ -1601,9 +1588,9 @@ fn render_overlay(frame: &mut Frame<'_>, full: Rect, app: &mut AppState) {
             }
 
             let footer_hint = if is_staged {
-                " [ / ] 切换待发图片 · d 移除当前图片 · O 在 Finder 定位 · Esc 返回编辑框"
+                " [ / ] 切换待发图片 · p/y 复制当前图 · d 移除当前图片 · O Finder 定位 · Esc 返回编辑框"
             } else {
-                " [ / ] 切换多图 · O 在 Finder 定位原图 · Esc 关闭"
+                " [ / ] 切换多图 · p/y 复制当前高清图 · O Finder 定位原图 · Esc 关闭"
             };
             frame.render_widget(
                 Paragraph::new(footer_hint).style(Style::default().fg(MUTED)),

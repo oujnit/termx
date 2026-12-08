@@ -135,6 +135,45 @@ impl Tweet {
     }
 
     #[must_use]
+    pub fn formatted_local_time(&self) -> String {
+        if self.created_at.is_empty() {
+            return String::new();
+        }
+        let Ok(parsed) = DateTime::parse_from_str(&self.created_at, "%a %b %d %H:%M:%S %z %Y")
+        else {
+            return String::new();
+        };
+        parsed
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    }
+
+    #[must_use]
+    pub fn translation_label(&self) -> String {
+        let raw_src = self.translation_source.as_deref().unwrap_or("Grok").trim();
+        let (engine, explicit_lang) = match raw_src.split_once(':') {
+            Some((e, l)) => (e.trim(), Some(l.trim())),
+            None => (raw_src, None),
+        };
+        let lang_zh = explicit_lang
+            .and_then(resolve_language_name_zh)
+            .or_else(|| resolve_language_name_zh(&self.lang))
+            .or_else(|| detect_script_language_zh(&self.text));
+
+        let is_grok = engine.is_empty()
+            || engine.eq_ignore_ascii_case("grok")
+            || engine.eq_ignore_ascii_case("x");
+
+        match (is_grok, lang_zh) {
+            (true, Some(l)) => format!("由 Grok 翻译自{l}"),
+            (true, None) => "由 Grok 翻译".to_owned(),
+            (false, Some(l)) => format!("翻译自{l}"),
+            (false, None) => "自动翻译".to_owned(),
+        }
+    }
+
+    #[must_use]
     pub fn needs_chinese_translation(&self) -> bool {
         if self
             .translation
@@ -540,4 +579,159 @@ pub enum WorkerEvent {
         tweets: Vec<Tweet>,
     },
     Error(String),
+}
+
+#[must_use]
+pub fn resolve_language_name_zh(code: &str) -> Option<&'static str> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // If X already returned a localized Chinese language label, match common ones or pass through
+    let lower = trimmed.to_ascii_lowercase();
+    let base = lower.split(['-', '_']).next().unwrap_or(lower.as_str());
+    match lower.as_str() {
+        "und" | "zxx" | "art" | "qme" | "qam" | "qct" | "qht" | "qst" | "zh" | "zh-cn"
+        | "zh-tw" | "zh-hans" | "zh-hant" | "zh-hk" => return None,
+        "英语" | "英文" => return Some("英语"),
+        "日语" | "日文" => return Some("日语"),
+        "韩语" | "韩文" | "朝鲜语" => return Some("韩语"),
+        "法语" | "法文" => return Some("法语"),
+        "德语" | "德文" => return Some("德语"),
+        "西班牙语" => return Some("西班牙语"),
+        "俄语" | "俄文" => return Some("俄语"),
+        "葡萄牙语" => return Some("葡萄牙语"),
+        "意大利语" => return Some("意大利语"),
+        "阿拉伯语" => return Some("阿拉伯语"),
+        _ => {}
+    }
+
+    match base {
+        "en" => Some("英语"),
+        "ja" | "jp" => Some("日语"),
+        "ko" | "kr" => Some("韩语"),
+        "fr" => Some("法语"),
+        "de" => Some("德语"),
+        "es" => Some("西班牙语"),
+        "ru" => Some("俄语"),
+        "pt" => Some("葡萄牙语"),
+        "it" => Some("意大利语"),
+        "ar" => Some("阿拉伯语"),
+        "tr" => Some("土耳其语"),
+        "vi" => Some("越南语"),
+        "th" => Some("泰语"),
+        "id" | "in" => Some("印尼语"),
+        "ms" => Some("马来语"),
+        "hi" => Some("印地语"),
+        "nl" => Some("荷兰语"),
+        "pl" => Some("波兰语"),
+        "uk" => Some("乌克兰语"),
+        "he" | "iw" => Some("希伯来语"),
+        "fa" => Some("波斯语"),
+        "sv" => Some("瑞典语"),
+        "da" => Some("丹麦语"),
+        "no" | "nb" | "nn" => Some("挪威语"),
+        "fi" => Some("芬兰语"),
+        "cs" => Some("捷克语"),
+        "el" => Some("希腊语"),
+        "hu" => Some("匈牙利语"),
+        "ro" => Some("罗马尼亚语"),
+        "bg" => Some("保加利亚语"),
+        "tl" | "fil" => Some("菲律宾语"),
+        "ur" => Some("乌尔都语"),
+        "bn" => Some("孟加拉语"),
+        "ta" => Some("泰米尔语"),
+        "ca" => Some("加泰罗尼亚语"),
+        "sr" => Some("塞尔维亚语"),
+        "hr" => Some("克罗地亚语"),
+        "sk" => Some("斯洛伐克语"),
+        "lt" => Some("立陶宛语"),
+        "lv" => Some("拉脱维亚语"),
+        "et" => Some("爱沙尼亚语"),
+        _ => None,
+    }
+}
+
+fn detect_script_language_zh(text: &str) -> Option<&'static str> {
+    let mut kana = 0_usize;
+    let mut hangul = 0_usize;
+    let mut cyrillic = 0_usize;
+    let mut arabic = 0_usize;
+    let mut thai = 0_usize;
+    let mut hebrew = 0_usize;
+    let mut devanagari = 0_usize;
+    let mut greek = 0_usize;
+
+    for ch in text.chars() {
+        let u = ch as u32;
+        if (0x3040..=0x30FF).contains(&u) || (0x31F0..=0x31FF).contains(&u) {
+            kana += 1;
+        } else if (0xAC00..=0xD7AF).contains(&u) || (0x1100..=0x11FF).contains(&u) {
+            hangul += 1;
+        } else if (0x0400..=0x04FF).contains(&u) {
+            cyrillic += 1;
+        } else if (0x0600..=0x06FF).contains(&u) {
+            arabic += 1;
+        } else if (0x0E00..=0x0E7F).contains(&u) {
+            thai += 1;
+        } else if (0x0590..=0x05FF).contains(&u) {
+            hebrew += 1;
+        } else if (0x0900..=0x097F).contains(&u) {
+            devanagari += 1;
+        } else if (0x0370..=0x03FF).contains(&u) {
+            greek += 1;
+        }
+    }
+
+    if kana >= 2 {
+        Some("日语")
+    } else if hangul >= 2 {
+        Some("韩语")
+    } else if cyrillic >= 3 {
+        Some("俄语")
+    } else if arabic >= 3 {
+        Some("阿拉伯语")
+    } else if thai >= 2 {
+        Some("泰语")
+    } else if hebrew >= 2 {
+        Some("希伯来语")
+    } else if devanagari >= 2 {
+        Some("印地语")
+    } else if greek >= 3 {
+        Some("希腊语")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod lang_label_tests {
+    use super::*;
+
+    #[test]
+    fn formats_grok_and_fallback_translation_source_labels() {
+        let mut tw = Tweet {
+            lang: "en".to_owned(),
+            text: "Hello world".to_owned(),
+            translation: Some("你好世界".to_owned()),
+            translation_source: Some("Grok:en".to_owned()),
+            ..Tweet::default()
+        };
+        assert_eq!(tw.translation_label(), "由 Grok 翻译自英语");
+
+        // Legacy cached rows without `:lang` suffix fall back to `tweet.lang`
+        tw.translation_source = Some("Grok".to_owned());
+        tw.lang = "ja".to_owned();
+        assert_eq!(tw.translation_label(), "由 Grok 翻译自日语");
+
+        // `und` language tweets fall back to Unicode script detection
+        tw.lang = "und".to_owned();
+        tw.text = "おはようございます！今日もよろしくお願いします".to_owned();
+        assert_eq!(tw.translation_label(), "由 Grok 翻译自日语");
+
+        // Non-Grok fallback translation source
+        tw.translation_source = Some("译:fr".to_owned());
+        tw.text = "Bonjour tout le monde".to_owned();
+        assert_eq!(tw.translation_label(), "翻译自法语");
+    }
 }

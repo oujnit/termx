@@ -6,6 +6,7 @@ pub mod keymap;
 pub mod media;
 pub mod media_cache;
 pub mod model;
+pub mod share_card;
 pub mod sidebar;
 pub mod statusline;
 pub mod store;

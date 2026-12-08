@@ -128,6 +128,8 @@ pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("expand", "在当前位置展开或收起长推文与引用推文的完整全文"),
     ("quoted", "在右侧分栏展开选中推文内部的被引用原帖"),
     ("video", "调用本机 IINA 播放器直接播放推文高清视频"),
+    ("img", "复制当前推文的高清配图原图到系统剪贴板"),
+    ("shot", "生成当前推文 2x Retina 高清卡片截图并复制到剪贴板"),
     ("link", "复制当前选中帖子的 https://x.com/... 链接"),
     ("copy", "复制当前选中帖子的纯文本正文"),
     ("open", "在系统浏览器打开当前选中推文"),
@@ -195,6 +197,8 @@ pub struct AppState {
     pending_g: Option<Instant>,
     next_search_id: u64,
     spinner_step: usize,
+    pending_copy_image_url: Option<String>,
+    pending_card_tweet_id: Option<String>,
 }
 
 impl AppState {
@@ -281,6 +285,8 @@ impl AppState {
             pending_g: None,
             next_search_id: 1,
             spinner_step: 0,
+            pending_copy_image_url: None,
+            pending_card_tweet_id: None,
         }
     }
 
@@ -594,9 +600,13 @@ impl AppState {
             }
             WorkerEvent::TweetHydrated { focal_id, tweets } => {
                 self.hydrating_tweets.remove(&focal_id);
-                self.hydrated_tweets.insert(focal_id);
+                self.hydrated_tweets.insert(focal_id.clone());
                 self.absorb_full_tweets_everywhere(&tweets);
-                self.set_status("已展开完整帖子全文 · 再按 z 可收起");
+                if self.pending_card_tweet_id.as_deref() == Some(focal_id.as_str()) {
+                    out.extend(self.try_complete_pending_card());
+                } else {
+                    self.set_status("已展开完整帖子全文 · 再按 z 可收起");
+                }
             }
             WorkerEvent::LikeConfirmed {
                 tweet_id: _,
@@ -721,10 +731,33 @@ impl AppState {
             }
             WorkerEvent::MediaReady { url, path } => {
                 self.media_failures.remove(&url);
-                self.media_paths.insert(url, path);
+                self.media_paths.insert(url.clone(), path.clone());
+                if self.pending_copy_image_url.as_deref() == Some(url.as_str()) {
+                    self.pending_copy_image_url = None;
+                    match crate::share_card::copy_image_file_to_clipboard(&path) {
+                        Ok((w, h)) => {
+                            self.set_status(format!(
+                                "原图加载完成，已自动复制到剪贴板 · {w}x{h}"
+                            ));
+                        }
+                        Err(err) => {
+                            self.set_status(format!("复制图片失败: {err}"));
+                        }
+                    }
+                }
+                if self.pending_card_tweet_id.is_some() {
+                    out.extend(self.try_complete_pending_card());
+                }
             }
             WorkerEvent::MediaFailed { url, error } => {
+                if self.pending_copy_image_url.as_deref() == Some(url.as_str()) {
+                    self.pending_copy_image_url = None;
+                    self.set_status(format!("原图下载失败，无法复制: {error}"));
+                }
                 self.media_failures.insert(url, error);
+                if self.pending_card_tweet_id.is_some() {
+                    out.extend(self.try_complete_pending_card());
+                }
             }
             WorkerEvent::TweetTranslated {
                 tweet_id,
@@ -1475,6 +1508,8 @@ impl AppState {
                 Vec::new()
             }
             (_, Some('O')) => self.reveal_selected_media_in_finder(),
+            (_, Some('p')) => self.copy_selected_media_to_clipboard(),
+            (_, Some('s' | 'S')) => self.copy_selected_tweet_card_to_clipboard(),
             // `w` opens the original tweet or video URL in the system browser
             (_, Some('w')) => {
                 self.open_selected_in_browser();
@@ -1673,6 +1708,32 @@ impl AppState {
                                 }
                             }
                             self.set_status("已移除该待发图片");
+                        }
+                    }
+                    KeyCode::Char('p' | 'y') => {
+                        let total = sources.len();
+                        let cur_idx = *index;
+                        if let Some(src) = sources.get(cur_idx).cloned() {
+                            match src {
+                                MediaSource::File(path) => {
+                                    match crate::share_card::copy_image_file_to_clipboard(&path) {
+                                        Ok((w, h)) => self.set_status(format!(
+                                            "已复制第 {}/{total} 张图片到剪贴板 · {w}x{h}",
+                                            cur_idx + 1
+                                        )),
+                                        Err(err) => {
+                                            self.set_status(format!("复制图片失败: {err}"));
+                                        }
+                                    }
+                                }
+                                MediaSource::Url(url) => {
+                                    return self.copy_media_url_to_clipboard(
+                                        &url,
+                                        cur_idx + 1,
+                                        total,
+                                    );
+                                }
+                            }
                         }
                     }
                     KeyCode::Char('O') => {
@@ -1893,6 +1954,12 @@ impl AppState {
         if cmd == "video" || cmd == "play" {
             self.play_selected_video();
             return Vec::new();
+        }
+        if cmd == "img" || cmd == "copy-image" || cmd == "copy image" {
+            return self.copy_selected_media_to_clipboard();
+        }
+        if cmd == "shot" || cmd == "card" || cmd == "screenshot" {
+            return self.copy_selected_tweet_card_to_clipboard();
         }
         if cmd == "link" || cmd == "copy link" {
             if let Some(tw) = self.selected_tweet() {
@@ -2741,6 +2808,168 @@ impl AppState {
         vec![BridgeCommand::FetchMedia {
             url: url.to_owned(),
         }]
+    }
+
+    fn copy_selected_media_to_clipboard(&mut self) -> Vec<BridgeCommand> {
+        let Some(tw) = self.selected_tweet() else {
+            return Vec::new();
+        };
+        let urls: Vec<String> = if !tw.media.is_empty() {
+            tw.media.iter().map(|m| m.url.clone()).collect()
+        } else if let Some(q) = &tw.quoted {
+            q.media.iter().map(|m| m.url.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let Some(first_url) = urls.first() else {
+            self.set_status("当前推文不包含可复制的图片");
+            return Vec::new();
+        };
+        self.copy_media_url_to_clipboard(first_url, 1, urls.len())
+    }
+
+    fn copy_media_url_to_clipboard(
+        &mut self,
+        url: &str,
+        one_based_index: usize,
+        total: usize,
+    ) -> Vec<BridgeCommand> {
+        if let Some(path) = self.media_paths.get(url).cloned()
+            && path.is_file()
+        {
+            match crate::share_card::copy_image_file_to_clipboard(&path) {
+                Ok((w, h)) => {
+                    if total > 1 && matches!(self.overlay, Overlay::None) {
+                        self.set_status(format!(
+                            "已复制第 {one_based_index}/{total} 张高清图片 · {w}x{h} · 按 o 翻页后按 p 可复制指定单张"
+                        ));
+                    } else if total > 1 {
+                        self.set_status(format!(
+                            "已复制第 {one_based_index}/{total} 张高清图片 · {w}x{h}"
+                        ));
+                    } else {
+                        self.set_status(format!("已复制高清图片到剪贴板 · {w}x{h}"));
+                    }
+                }
+                Err(err) => {
+                    self.set_status(format!("复制图片失败: {err}"));
+                }
+            }
+            return Vec::new();
+        }
+
+        self.pending_copy_image_url = Some(url.to_owned());
+        self.set_status("正在加载原图，完成后将自动复制到剪贴板…");
+        vec![BridgeCommand::FetchMedia {
+            url: url.to_owned(),
+        }]
+    }
+
+    fn find_tweet_by_id(&self, tweet_id: &str) -> Option<Tweet> {
+        if let Some(cur) = self.selected_tweet()
+            && cur.id == tweet_id
+        {
+            return Some(cur.clone());
+        }
+        for thread in self.thread_stack.iter().rev() {
+            if let Some(tw) = thread.tweets.iter().find(|t| t.id == tweet_id) {
+                return Some(tw.clone());
+            }
+        }
+        for view in self.feed_views.values() {
+            if let Some(tw) = view.tweets.iter().find(|t| t.id == tweet_id) {
+                return Some(tw.clone());
+            }
+        }
+        None
+    }
+
+    fn copy_selected_tweet_card_to_clipboard(&mut self) -> Vec<BridgeCommand> {
+        let Some(tw) = self.selected_tweet().cloned() else {
+            return Vec::new();
+        };
+        self.pending_card_tweet_id = Some(tw.id.clone());
+        let cmds = self.try_complete_pending_card();
+        if !cmds.is_empty() {
+            self.set_status("正在补齐完整长文与高清配图，就绪后自动复制卡片截图…");
+        }
+        cmds
+    }
+
+    fn try_complete_pending_card(&mut self) -> Vec<BridgeCommand> {
+        let Some(target_id) = self.pending_card_tweet_id.clone() else {
+            return Vec::new();
+        };
+        let Some(tw) = self.find_tweet_by_id(&target_id) else {
+            self.pending_card_tweet_id = None;
+            return Vec::new();
+        };
+
+        let mut needed_cmds = Vec::new();
+        if tw.is_truncated
+            && !self.hydrated_tweets.contains(&tw.id)
+            && !self.hydrating_tweets.contains(&tw.id)
+            && self.bridge_connected
+        {
+            self.hydrating_tweets.insert(tw.id.clone());
+            needed_cmds.push(BridgeCommand::HydrateTweet {
+                tweet_id: tw.id.clone(),
+            });
+        } else if self.hydrating_tweets.contains(&tw.id) {
+            return Vec::new();
+        }
+
+        let mut missing_urls = Vec::new();
+        for m in tw.media.iter().take(4) {
+            if !m.url.is_empty()
+                && !self.media_paths.contains_key(&m.url)
+                && !self.media_failures.contains_key(&m.url)
+            {
+                missing_urls.push(m.url.clone());
+            }
+        }
+        if let Some(q) = &tw.quoted
+            && let Some(qm) = q.media.first()
+            && !qm.url.is_empty()
+            && !self.media_paths.contains_key(&qm.url)
+            && !self.media_failures.contains_key(&qm.url)
+        {
+            missing_urls.push(qm.url.clone());
+        }
+
+        if self.bridge_connected && !missing_urls.is_empty() {
+            for u in missing_urls {
+                needed_cmds.push(BridgeCommand::FetchMedia { url: u });
+            }
+        }
+
+        if !needed_cmds.is_empty() {
+            return needed_cmds;
+        }
+
+        self.pending_card_tweet_id = None;
+        let show_main_tr = !self.hidden_translations.contains(&tw.id);
+        let show_quote_tr = tw
+            .quoted
+            .as_ref()
+            .is_none_or(|q| !self.hidden_translations.contains(&q.id));
+
+        match crate::share_card::copy_tweet_card_to_clipboard(
+            &tw,
+            show_main_tr,
+            show_quote_tr,
+            &self.media_paths,
+        ) {
+            Ok((w, h)) => {
+                self.set_status(format!(
+                    "已复制高清推文卡片截图到剪贴板 · {w}x{h} · 可直接 Cmd-V 粘贴"
+                ));
+            }
+            Err(err) => {
+                self.set_status(format!("生成推文卡片截图失败: {err}"));
+            }
+        }
+        Vec::new()
     }
 
     fn open_selected_in_browser(&mut self) {

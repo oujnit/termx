@@ -638,8 +638,14 @@ function parseTweetObject(rawNode, retweetDepth = 0, quoteDepth = 0) {
     }
     const cleanTr = decodeHtmlEntities(trRaw).trim();
     if (cleanTr && cleanTr !== cleanedText) {
+      const trLang =
+        grokTr.data?.localized_source_language ||
+        grokTr.data?.source_language ||
+        grokTr.data?.sourceLanguage ||
+        legacy.lang ||
+        "";
       translation = cleanTr;
-      translationSource = "Grok";
+      translationSource = trLang ? `Grok:${trLang}` : "Grok";
     }
   }
 
@@ -1135,10 +1141,16 @@ async function dispatchOp(msg) {
             if (resp.ok) {
               const data = await resp.json().catch(() => null);
               if (data && typeof data.translation === "string" && data.translation.trim()) {
+                const srcLang =
+                  data.localizedSourceLanguage ||
+                  data.sourceLanguage ||
+                  data.source_language ||
+                  "";
+                const baseSrc = src === "X" ? "Grok" : data.translationSource || "X";
                 return {
                   tweet_id: tweetId,
                   translation: decodeHtmlEntities(data.translation.trim()),
-                  source: src === "X" ? "Grok" : data.translationSource || "X",
+                  source: srcLang ? `${baseSrc}:${srcLang}` : baseSrc,
                 };
               }
             }
@@ -1156,9 +1168,13 @@ async function dispatchOp(msg) {
         const data = await resp.json().catch(() => null);
         // Formats: [["译文", "en"]] or ["译文"]
         let translated = "";
+        let detectedLang = "";
         if (Array.isArray(data)) {
           if (Array.isArray(data[0])) {
             translated = data.map((item) => (Array.isArray(item) ? item[0] : "")).join("");
+            if (typeof data[0][1] === "string" && data[0][1].length <= 12) {
+              detectedLang = data[0][1];
+            }
           } else if (typeof data[0] === "string") {
             translated = data[0];
           }
@@ -1167,7 +1183,7 @@ async function dispatchOp(msg) {
           return {
             tweet_id: tweetId,
             translation: translated.trim(),
-            source: "译",
+            source: detectedLang ? `译:${detectedLang}` : "译",
           };
         }
       }

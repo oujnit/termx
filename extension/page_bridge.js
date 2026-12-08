@@ -394,9 +394,15 @@
       if (resp.ok) {
         const json = await resp.json().catch(() => null);
         if (json && typeof json.translation === "string" && json.translation.trim()) {
+          const srcLang =
+            json.localizedSourceLanguage ||
+            json.sourceLanguage ||
+            json.source_language ||
+            "";
+          const baseSrc = src === "X" ? "Grok" : json.translationSource || "X";
           return {
             translation: json.translation.trim(),
-            source: src === "X" ? "Grok" : json.translationSource || "X",
+            source: srcLang ? `${baseSrc}:${srcLang}` : baseSrc,
           };
         }
       }
