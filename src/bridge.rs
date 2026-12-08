@@ -18,7 +18,7 @@ use crate::model::{BridgeCommand, FeedKind, Tweet, UserProfile, Viewer, WorkerEv
 use crate::store::Store;
 
 pub const EXTENSION_ID: &str = "gjcgohbobigfnbjbgcdihndfcdnjonoj";
-pub const EXPECTED_EXTENSION_VERSION: &str = "0.4.2";
+pub const EXPECTED_EXTENSION_VERSION: &str = "0.4.3";
 pub const HOST_NAME: &str = "dev.termx.bridge";
 pub const DEFAULT_BRIDGE_PORT: u16 = 17472;
 
@@ -340,6 +340,22 @@ pub async fn run_native_host() -> Result<()> {
         }
     });
 
+    // Task 1b: Periodic 25s lightweight heartbeat over Native Messaging pipe
+    // so Chrome's MV3 Service Worker idle timer never expires when all browser windows are closed.
+    let keepalive_sender = to_chrome_tx.clone();
+    let keepalive_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(25));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        let payload = br#"{"id":"0:0","op":"keepalive"}"#.to_vec();
+        loop {
+            tick.tick().await;
+            if keepalive_sender.send(payload.clone()).await.is_err() {
+                break;
+            }
+        }
+    });
+
     // Task 2: Accept local TCP clients (`tx` TUI or status check)
     let clients_accept = Arc::clone(&clients);
     let accept_task = tokio::spawn(async move {
@@ -396,6 +412,9 @@ pub async fn run_native_host() -> Result<()> {
             && let Some((cid_str, orig_json)) = id_str.split_once(':')
             && let Ok(client_id) = cid_str.parse::<u64>()
         {
+            if client_id == 0 {
+                continue;
+            }
             let restored_id = serde_json::from_str::<Value>(orig_json).unwrap_or(Value::Null);
             obj.insert("id".to_owned(), restored_id);
             if let Ok(encoded) = serde_json::to_vec(&json_val)
@@ -406,6 +425,7 @@ pub async fn run_native_host() -> Result<()> {
         }
     }
 
+    keepalive_task.abort();
     accept_task.abort();
     stdout_task.abort();
     Ok(())

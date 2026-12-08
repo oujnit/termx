@@ -36,9 +36,35 @@ const FALLBACK_OPS = {
 
 let nativePort = null;
 let reconnectTimer = null;
+let keepaliveTimer = null;
 let directClient = null;
 let directClientPromise = null;
 const userCache = new Map();
+
+function ensureKeepaliveAlarm() {
+  try {
+    chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
+  } catch (_) {}
+}
+
+function startSwKeepalive() {
+  if (keepaliveTimer) return;
+  keepaliveTimer = setInterval(() => {
+    if (!nativePort) return;
+    try {
+      chrome.runtime.getPlatformInfo(() => {
+        void chrome.runtime.lastError;
+      });
+    } catch (_) {}
+  }, 25000);
+}
+
+function stopSwKeepalive() {
+  if (keepaliveTimer) {
+    clearInterval(keepaliveTimer);
+    keepaliveTimer = null;
+  }
+}
 
 function connectNativeHost() {
   if (nativePort) return;
@@ -49,6 +75,7 @@ function connectNativeHost() {
   try {
     const port = chrome.runtime.connectNative(HOST_NAME);
     nativePort = port;
+    startSwKeepalive();
     port.onMessage.addListener((msg) => {
       handleRpcMessage(msg, port);
     });
@@ -57,21 +84,23 @@ function connectNativeHost() {
       if (nativePort === port) {
         nativePort = null;
       }
+      stopSwKeepalive();
       reconnectTimer = setTimeout(connectNativeHost, 1500);
     });
   } catch (_) {
     nativePort = null;
+    stopSwKeepalive();
     reconnectTimer = setTimeout(connectNativeHost, 3000);
   }
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
+  ensureKeepaliveAlarm();
   connectNativeHost();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
+  ensureKeepaliveAlarm();
   connectNativeHost();
 });
 
@@ -81,6 +110,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
+ensureKeepaliveAlarm();
 connectNativeHost();
 
 async function getCt0Cookie() {
@@ -836,6 +866,10 @@ function arrayBufferToBase64(buffer) {
 
 async function dispatchOp(msg) {
   const op = msg.op;
+
+  if (op === "keepalive") {
+    return { alive: true, extension_version: EXTENSION_VERSION };
+  }
 
   if (op === "reload_extension") {
     setTimeout(() => {
