@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -18,11 +19,15 @@ use crate::model::{BridgeCommand, FeedKind, Tweet, UserProfile, Viewer, WorkerEv
 use crate::store::Store;
 
 pub const EXTENSION_ID: &str = "gjcgohbobigfnbjbgcdihndfcdnjonoj";
-pub const EXPECTED_EXTENSION_VERSION: &str = "0.4.4";
+pub const EXPECTED_EXTENSION_VERSION: &str = "0.4.5";
 pub const HOST_NAME: &str = "dev.termx.bridge";
 pub const DEFAULT_BRIDGE_PORT: u16 = 17472;
 
 const MAX_FRAME_BYTES: usize = 24 * 1024 * 1024;
+/// Chromium `NativeMessageProcessHost` enforces a strict 1 MiB limit on frames written
+/// from Native Host stdout -> Chrome extension; keep each upload chunk at 384 KiB raw
+/// (~512 KiB base64) so multi-image posts never trip Chrome's 1 MiB pipe limit.
+const UPLOAD_CHUNK_RAW_BYTES: usize = 384 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(35);
 
 const EXT_MANIFEST: &str = include_str!("../extension/manifest.json");
@@ -154,60 +159,90 @@ pub struct StatusReport {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadOutcome {
+    Offline,
+    Reloaded,
+    DeferredWindowless,
+    LegacyUnsupported,
+}
+
 /// Attempts to hot-reload the running Chrome extension over the active bridge port.
-/// Returns `None` if the bridge port is offline, `Some(true)` if hot-reload was accepted,
-/// or `Some(false)` if an older pre-0.4.2 extension is still loaded in Chrome memory.
-pub async fn request_extension_reload() -> Option<bool> {
+pub async fn request_extension_reload() -> ReloadOutcome {
     let port = bridge_port();
-    let stream = tokio::time::timeout(
+    let Ok(Ok(stream)) = tokio::time::timeout(
         Duration::from_millis(1200),
         TcpStream::connect(("127.0.0.1", port)),
     )
     .await
-    .ok()?
-    .ok()?;
+    else {
+        return ReloadOutcome::Offline;
+    };
 
     let (mut reader, mut writer) = stream.into_split();
-    let req = json!({ "id": 1, "op": "reload_extension" });
-    write_frame(&mut writer, &serde_json::to_vec(&req).ok()?)
-        .await
-        .ok()?;
+    let Ok(req_bytes) = serde_json::to_vec(&json!({ "id": 1, "op": "reload_extension" })) else {
+        return ReloadOutcome::LegacyUnsupported;
+    };
+    if write_frame(&mut writer, &req_bytes).await.is_err() {
+        return ReloadOutcome::Offline;
+    }
 
     match tokio::time::timeout(Duration::from_secs(3), read_frame(&mut reader)).await {
         Ok(Ok(Some(bytes))) => {
-            let val = serde_json::from_slice::<Value>(&bytes).ok()?;
+            let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+                return ReloadOutcome::LegacyUnsupported;
+            };
             if val.get("ok").and_then(Value::as_bool) == Some(true) {
-                tokio::time::sleep(Duration::from_millis(1200)).await;
-                Some(true)
+                let deferred = val
+                    .get("result")
+                    .and_then(|r| r.get("deferred_windowless"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if deferred {
+                    ReloadOutcome::DeferredWindowless
+                } else {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    ReloadOutcome::Reloaded
+                }
             } else {
-                Some(false)
+                ReloadOutcome::LegacyUnsupported
             }
         }
-        _ => Some(false),
+        _ => ReloadOutcome::LegacyUnsupported,
     }
 }
 
 pub async fn check_status() -> StatusReport {
     let port = bridge_port();
     let started = Instant::now();
-    let stream = match tokio::time::timeout(
+    let first_try = tokio::time::timeout(
         Duration::from_secs(2),
         TcpStream::connect(("127.0.0.1", port)),
     )
-    .await
-    {
+    .await;
+    let stream = match first_try {
         Ok(Ok(s)) => s,
         _ => {
-            return StatusReport {
-                bridge_listening: false,
-                signed_in: false,
-                viewer: None,
-                extension_version: None,
-                latency_ms: None,
-                error: Some(format!(
-                    "未检测到 Chrome 桥接监听端口 127.0.0.1:{port}，请确认已在 Chrome 加载扩展并保持 Chrome 运行"
-                )),
-            };
+            if maybe_wake_windowless_chrome_profile().await
+                && let Ok(Ok(s)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    TcpStream::connect(("127.0.0.1", port)),
+                )
+                .await
+            {
+                s
+            } else {
+                return StatusReport {
+                    bridge_listening: false,
+                    signed_in: false,
+                    viewer: None,
+                    extension_version: None,
+                    latency_ms: None,
+                    error: Some(format!(
+                        "未检测到 Chrome 桥接监听端口 127.0.0.1:{port}，请确认已在 Chrome 加载扩展并保持 Chrome 运行"
+                    )),
+                };
+            }
         }
     };
 
@@ -433,10 +468,11 @@ pub async fn run_native_host() -> Result<()> {
 
 // --- Async Multiplexed TUI Bridge Worker ---
 
+#[derive(Clone)]
 struct RpcConnection {
     writer: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
-    next_id: u64,
+    next_id: Arc<AtomicU64>,
 }
 
 impl RpcConnection {
@@ -490,13 +526,12 @@ impl RpcConnection {
         Ok(Self {
             writer: write_tx,
             pending,
-            next_id: 1,
+            next_id: Arc::new(AtomicU64::new(1)),
         })
     }
 
-    async fn call(&mut self, mut payload: Value) -> Result<oneshot::Receiver<Result<Value>>> {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
+    async fn call(&self, mut payload: Value) -> Result<oneshot::Receiver<Result<Value>>> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("id".to_owned(), json!(id));
         }
@@ -508,6 +543,15 @@ impl RpcConnection {
             bail!("Bridge socket disconnected");
         }
         Ok(rx)
+    }
+
+    async fn call_wait(&self, payload: Value, timeout: Duration) -> Result<Value> {
+        let rx = self.call(payload).await?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => bail!("Chrome bridge connection closed"),
+            Err(_) => bail!("请求 Chrome 桥接超时"),
+        }
     }
 }
 
@@ -595,21 +639,30 @@ async fn worker_loop(
     let mut in_flight_tr: HashSet<String> = HashSet::new();
     let mut failed_tr: HashSet<String> = HashSet::new();
     let (tr_done_tx, mut tr_done_rx) = mpsc::channel::<(String, bool)>(64);
+    let mut last_wake_attempt: Option<Instant> = None;
 
-    // Attempt immediate initial connect
+    // Attempt immediate initial connect (auto-waking windowless macOS Chrome if running in Dock)
     if let Ok(mut c) = RpcConnection::connect(port, disc_tx.clone()).await {
         probe_and_report(&mut c, &events).await;
         conn = Some(c);
     } else {
-        let _ = events
-            .send(WorkerEvent::BridgeStatus {
-                connected: false,
-                signed_in: false,
-                viewer: None,
-                latency_ms: None,
-                message: Some("离线缓存模式 · 打开 Chrome 并加载插件即自动连接".to_owned()),
-            })
-            .await;
+        last_wake_attempt = Some(Instant::now());
+        if maybe_wake_windowless_chrome_profile().await
+            && let Ok(mut c) = RpcConnection::connect(port, disc_tx.clone()).await
+        {
+            probe_and_report(&mut c, &events).await;
+            conn = Some(c);
+        } else {
+            let _ = events
+                .send(WorkerEvent::BridgeStatus {
+                    connected: false,
+                    signed_in: false,
+                    viewer: None,
+                    latency_ms: None,
+                    message: Some("离线缓存模式 · 打开 Chrome 并加载插件即自动连接".to_owned()),
+                })
+                .await;
+        }
     }
 
     let mut reconnect_tick = tokio::time::interval(Duration::from_secs(3));
@@ -657,6 +710,14 @@ async fn worker_loop(
                 if let Ok(mut c) = RpcConnection::connect(port, disc_tx.clone()).await {
                     probe_and_report(&mut c, &events).await;
                     conn = Some(c);
+                } else if last_wake_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(12)) {
+                    last_wake_attempt = Some(Instant::now());
+                    if maybe_wake_windowless_chrome_profile().await
+                        && let Ok(mut c) = RpcConnection::connect(port, disc_tx.clone()).await
+                    {
+                        probe_and_report(&mut c, &events).await;
+                        conn = Some(c);
+                    }
                 }
             }
             maybe_cmd = commands.recv() => {
@@ -1009,23 +1070,32 @@ async fn worker_loop(
                         quote_url,
                         attachments,
                     } => {
-                        let Some(c) = conn.as_mut() else {
+                        if conn.is_none() {
+                            if let Ok(mut fresh) = RpcConnection::connect(port, disc_tx.clone()).await {
+                                probe_and_report(&mut fresh, &events).await;
+                                conn = Some(fresh);
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(1600)).await;
+                                if let Ok(mut fresh) = RpcConnection::connect(port, disc_tx.clone()).await {
+                                    probe_and_report(&mut fresh, &events).await;
+                                    conn = Some(fresh);
+                                }
+                            }
+                        }
+                        let Some(c) = conn.as_ref() else {
                             let _ = events.send(WorkerEvent::PostFailed {
                                 error: "未连接 Chrome 桥接，草稿与图片已保留，连接后可重试发送".to_owned(),
                             }).await;
                             continue;
                         };
-                        let mut encoded_attachments = Vec::with_capacity(attachments.len());
+                        let mut raw_attachments: Vec<(String, Vec<u8>)> =
+                            Vec::with_capacity(attachments.len());
                         let mut temp_paths = Vec::new();
                         let mut read_err = None;
                         for att in &attachments {
                             match tokio::fs::read(&att.path).await {
                                 Ok(bytes) if !bytes.is_empty() => {
-                                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                                    encoded_attachments.push(json!({
-                                        "mime": att.mime,
-                                        "base64": b64,
-                                    }));
+                                    raw_attachments.push((att.mime.clone(), bytes));
                                     if att.is_temp {
                                         temp_paths.push(att.path.clone());
                                     }
@@ -1035,7 +1105,7 @@ async fn worker_loop(
                                     break;
                                 }
                                 Err(err) => {
-                                    read_err = Some(format!("读取待发图片失败 ({}): {err}", att.label));
+                                    read_err = Some(format!("读取待发图片失败 {}: {err}", att.label));
                                     break;
                                 }
                             }
@@ -1045,37 +1115,120 @@ async fn worker_loop(
                             continue;
                         }
 
-                        if let Ok(rx) = c.call(json!({
-                            "op": "post_tweet",
-                            "text": text,
-                            "reply_to_id": reply_to_id,
-                            "quote_url": quote_url,
-                            "attachments": encoded_attachments,
-                        })).await {
-                            let ev = events.clone();
-                            let st = store.clone();
-                            tokio::spawn(async move {
-                                match tokio::time::timeout(Duration::from_secs(75), rx).await {
-                                    Ok(Ok(Ok(val))) => {
-                                        for tp in temp_paths {
-                                            let _ = tokio::fs::remove_file(tp).await;
-                                        }
-                                        let created = val.get("tweet")
-                                            .and_then(|v| serde_json::from_value::<Tweet>(v.clone()).ok());
-                                        if let (Some(s), Some(tw)) = (&st, &created) {
-                                            let _ = s.upsert_tweets(std::slice::from_ref(tw)).await;
-                                        }
-                                        let _ = ev.send(WorkerEvent::TweetPosted { tweet: created, reply_to_id }).await;
-                                    }
-                                    Ok(Ok(Err(err))) => {
-                                        let _ = ev.send(WorkerEvent::PostFailed { error: err.to_string() }).await;
-                                    }
-                                    _ => {
-                                        let _ = ev.send(WorkerEvent::PostFailed { error: "上传图片或发送推文超时".to_owned() }).await;
+                        let rpc = c.clone();
+                        let ev = events.clone();
+                        let st = store.clone();
+                        tokio::spawn(async move {
+                            static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+                            let mut media_ids = Vec::with_capacity(raw_attachments.len());
+
+                            for (mime, bytes) in raw_attachments {
+                                let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+                                let upload_id = format!("up-{}-{seq}", std::process::id());
+                                for chunk in bytes.chunks(UPLOAD_CHUNK_RAW_BYTES) {
+                                    let b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+                                    if let Err(err) = rpc
+                                        .call_wait(
+                                            json!({
+                                                "op": "stage_media_chunk",
+                                                "upload_id": upload_id,
+                                                "base64": b64,
+                                            }),
+                                            Duration::from_secs(20),
+                                        )
+                                        .await
+                                    {
+                                        let _ = rpc
+                                            .call(json!({
+                                                "op": "discard_staged_media",
+                                                "upload_id": upload_id,
+                                            }))
+                                            .await;
+                                        let _ = ev
+                                            .send(WorkerEvent::PostFailed {
+                                                error: format!("分片传输图片失败: {err}"),
+                                            })
+                                            .await;
+                                        return;
                                     }
                                 }
-                            });
-                        }
+
+                                match rpc
+                                    .call_wait(
+                                        json!({
+                                            "op": "commit_staged_media",
+                                            "upload_id": upload_id,
+                                            "mime": mime,
+                                        }),
+                                        Duration::from_secs(60),
+                                    )
+                                    .await
+                                {
+                                    Ok(res) => {
+                                        if let Some(mid) =
+                                            res.get("media_id").and_then(Value::as_str)
+                                            && !mid.is_empty()
+                                        {
+                                            media_ids.push(mid.to_owned());
+                                        } else {
+                                            let _ = ev
+                                                .send(WorkerEvent::PostFailed {
+                                                    error: "上传图片未返回有效 media_id".to_owned(),
+                                                })
+                                                .await;
+                                            return;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = ev
+                                            .send(WorkerEvent::PostFailed {
+                                                error: err.to_string(),
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                }
+                            }
+
+                            match rpc
+                                .call_wait(
+                                    json!({
+                                        "op": "post_tweet",
+                                        "text": text,
+                                        "reply_to_id": reply_to_id,
+                                        "quote_url": quote_url,
+                                        "media_ids": media_ids,
+                                    }),
+                                    Duration::from_secs(45),
+                                )
+                                .await
+                            {
+                                Ok(val) => {
+                                    for tp in temp_paths {
+                                        let _ = tokio::fs::remove_file(tp).await;
+                                    }
+                                    let created = val
+                                        .get("tweet")
+                                        .and_then(|v| serde_json::from_value::<Tweet>(v.clone()).ok());
+                                    if let (Some(s), Some(tw)) = (&st, &created) {
+                                        let _ = s.upsert_tweets(std::slice::from_ref(tw)).await;
+                                    }
+                                    let _ = ev
+                                        .send(WorkerEvent::TweetPosted {
+                                            tweet: created,
+                                            reply_to_id,
+                                        })
+                                        .await;
+                                }
+                                Err(err) => {
+                                    let _ = ev
+                                        .send(WorkerEvent::PostFailed {
+                                            error: err.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        });
                     }
                 }
             }
@@ -1101,10 +1254,16 @@ async fn probe_and_report(conn: &mut RpcConnection, events: &mpsc::Sender<Worker
                         "Chrome 内存中仍是旧版扩展，请在 chrome://extensions 刷新 TermX 或按 Cmd+Q 重启一次 Chrome 以启用 v{EXPECTED_EXTENSION_VERSION}"
                     ))
                 } else if ext_ver != Some(EXPECTED_EXTENSION_VERSION) {
-                    let _ = conn.call(json!({ "op": "reload_extension" })).await;
-                    Some(format!(
-                        "正在自动热重载 Chrome 扩展至 v{EXPECTED_EXTENSION_VERSION}…"
-                    ))
+                    if let Ok(rx) = conn.call(json!({ "op": "reload_extension" })).await
+                        && let Ok(Ok(Ok(r))) = tokio::time::timeout(Duration::from_secs(2), rx).await
+                        && r.get("deferred_windowless").and_then(Value::as_bool) == Some(true)
+                    {
+                        None
+                    } else {
+                        Some(format!(
+                            "正在自动热重载 Chrome 扩展至 v{EXPECTED_EXTENSION_VERSION}…"
+                        ))
+                    }
                 } else {
                     None
                 };
@@ -1247,4 +1406,49 @@ fn collect_cached_media(
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn maybe_wake_windowless_chrome_profile() -> bool {
+    let Ok(pgrep) = tokio::process::Command::new("pgrep")
+        .args(["-x", "Google Chrome"])
+        .output()
+        .await
+    else {
+        return false;
+    };
+    if !pgrep.status.success() {
+        return false;
+    }
+
+    let script = r#"
+tell application "Google Chrome"
+    if (count of windows) is 0 then
+        set w to make new window
+        set URL of active tab of w to "about:blank"
+        set visible of w to false
+        return "woke"
+    end if
+    return "noop"
+end tell
+"#;
+    let Ok(out) = tokio::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .await
+    else {
+        return false;
+    };
+    if String::from_utf8_lossy(&out.stdout).trim() == "woke" {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn maybe_wake_windowless_chrome_profile() -> bool {
+    false
 }

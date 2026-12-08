@@ -40,6 +40,28 @@ let keepaliveTimer = null;
 let directClient = null;
 let directClientPromise = null;
 const userCache = new Map();
+const stagedUploads = new Map();
+let pendingWindowReload = false;
+
+chrome.windows.onCreated.addListener(() => {
+  if (pendingWindowReload) {
+    pendingWindowReload = false;
+    setTimeout(() => {
+      try {
+        chrome.runtime.reload();
+      } catch (_) {}
+    }, 300);
+  }
+});
+
+function pruneStaleStagedUploads() {
+  const now = Date.now();
+  for (const [key, entry] of stagedUploads.entries()) {
+    if (now - entry.updatedAt > 5 * 60 * 1000) {
+      stagedUploads.delete(key);
+    }
+  }
+}
 
 function ensureKeepaliveAlarm() {
   try {
@@ -749,13 +771,12 @@ function base64ToUint8Array(b64) {
   return bytes;
 }
 
-async function uploadSingleMedia({ base64, mime }) {
+async function uploadMediaBytes(bytes, mime) {
   const ct0 = await getCt0Cookie();
   if (!ct0) {
     throw new Error("Chrome 中尚未登录 x.com，无法上传图片");
   }
-  const bytes = base64ToUint8Array(base64);
-  if (bytes.byteLength === 0) {
+  if (!bytes || bytes.byteLength === 0) {
     throw new Error("待上传图片数据为空");
   }
   const mediaType = mime || "image/png";
@@ -858,6 +879,10 @@ async function uploadSingleMedia({ base64, mime }) {
   return mediaId;
 }
 
+async function uploadSingleMedia({ base64, mime }) {
+  return uploadMediaBytes(base64ToUint8Array(base64), mime);
+}
+
 function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
   const chunkSize = 0x8000;
@@ -878,6 +903,15 @@ async function dispatchOp(msg) {
   }
 
   if (op === "reload_extension") {
+    const wins = await chrome.windows.getAll().catch(() => []);
+    if (!wins || wins.length === 0) {
+      pendingWindowReload = true;
+      return {
+        reloading: false,
+        deferred_windowless: true,
+        previous_version: EXTENSION_VERSION,
+      };
+    }
     setTimeout(() => {
       try {
         chrome.runtime.reload();
@@ -1033,15 +1067,75 @@ async function dispatchOp(msg) {
     return { tweet_id: String(msg.tweet_id), retweeted: op === "retweet" };
   }
 
+  if (op === "stage_media_chunk") {
+    pruneStaleStagedUploads();
+    const uploadId = String(msg.upload_id || "");
+    if (!uploadId) {
+      throw new Error("Missing upload_id for media chunk");
+    }
+    const chunk = base64ToUint8Array(String(msg.base64 || ""));
+    let entry = stagedUploads.get(uploadId);
+    if (!entry) {
+      entry = { chunks: [], totalBytes: 0, updatedAt: Date.now() };
+      stagedUploads.set(uploadId, entry);
+    }
+    if (entry.totalBytes + chunk.byteLength > 20 * 1024 * 1024) {
+      stagedUploads.delete(uploadId);
+      throw new Error("单张待上传图片超过 20 MiB 上限");
+    }
+    entry.chunks.push(chunk);
+    entry.totalBytes += chunk.byteLength;
+    entry.updatedAt = Date.now();
+    return {
+      upload_id: uploadId,
+      staged_chunks: entry.chunks.length,
+      total_bytes: entry.totalBytes,
+    };
+  }
+
+  if (op === "discard_staged_media") {
+    const uploadId = String(msg.upload_id || "");
+    const existed = stagedUploads.delete(uploadId);
+    return { upload_id: uploadId, discarded: existed };
+  }
+
+  if (op === "commit_staged_media") {
+    pruneStaleStagedUploads();
+    const uploadId = String(msg.upload_id || "");
+    const entry = stagedUploads.get(uploadId);
+    stagedUploads.delete(uploadId);
+    if (!entry || entry.totalBytes === 0) {
+      throw new Error("未找到已分片传输的待上传图片数据");
+    }
+    const merged = new Uint8Array(entry.totalBytes);
+    let offset = 0;
+    for (const c of entry.chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    const mediaId = await uploadMediaBytes(merged, msg.mime || "image/png");
+    return { upload_id: uploadId, media_id: mediaId };
+  }
+
   if (op === "post_tweet") {
     const text = String(msg.text || "").trim();
+    const preUploadedIds = Array.isArray(msg.media_ids) ? msg.media_ids.slice(0, 4) : [];
     const attachments = Array.isArray(msg.attachments) ? msg.attachments.slice(0, 4) : [];
-    if (!text && attachments.length === 0) {
+    if (!text && preUploadedIds.length === 0 && attachments.length === 0) {
       throw new Error("推文文字与图片不能同时为空");
     }
 
     const mediaEntities = [];
+    for (const mid of preUploadedIds) {
+      if (mid) {
+        mediaEntities.push({
+          media_id: String(mid),
+          tagged_users: [],
+        });
+      }
+    }
     for (const att of attachments) {
+      if (mediaEntities.length >= 4) break;
       if (att && att.base64) {
         const mediaId = await uploadSingleMedia({
           base64: att.base64,

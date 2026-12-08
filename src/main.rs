@@ -82,18 +82,23 @@ async fn main() -> Result<()> {
                 println!("  {}", p.display());
             }
             match bridge::request_extension_reload().await {
-                Some(true) => {
+                bridge::ReloadOutcome::Reloaded => {
                     println!(
                         "\n✓ 已自动通知正在运行的 Chrome 热重载扩展至 v{}，无需手动刷新！",
                         bridge::EXPECTED_EXTENSION_VERSION
                     );
                 }
-                Some(false) => {
+                bridge::ReloadOutcome::DeferredWindowless => {
+                    println!(
+                        "\n✓ 当前 Chrome 处于无窗口后台常驻模式，已保持现有桥接不断连，新版本将在下次打开任意窗口时自动热生效！"
+                    );
+                }
+                bridge::ReloadOutcome::LegacyUnsupported => {
                     println!(
                         "\n⚠ 检测到 Chrome 内存中仍驻留着旧版扩展进程，请执行以下任一操作使其立即加载新版本:\n  - 方式一: 在 Chrome 打开 chrome://extensions，点击 TermX Browser Bridge 右下角的刷新图标\n  - 方式二: 按 Cmd+Q 彻底退出并重新打开一次 Chrome"
                     );
                 }
-                None => {
+                bridge::ReloadOutcome::Offline => {
                     println!(
                         "\n下一步只需在 Chrome 中执行一次:\n  1. 地址栏打开 chrome://extensions\n  2. 打开右上角「开发者模式」\n  3. 点击「加载已解压的扩展程序」，选择目录:\n     {}\n  4. 确保已在 Chrome 登录 https://x.com，随后运行 `tx` 即可！",
                         report.extension_dir.display()
