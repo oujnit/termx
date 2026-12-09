@@ -13,7 +13,7 @@ const MAX_LUA_MEMORY: usize = 8 * 1024 * 1024;
 
 pub const DEFAULT_CONFIG_LUA: &str = r#"-- TermX declarative configuration. Reload live in the app with `:reload`.
 return {
-  ghost_text = "Enter 发送 · Ctrl-J 换行 · Esc 保存草稿返回",
+  ghost_text = "Enter 唤起官方发帖框 · Ctrl-J 换行 · Esc 保存草稿返回",
   nerd_font = false,
   auto_translate = true,
   sidebar = { width = 24, time_color = "cyan", unread_color = "yellow" },
@@ -42,7 +42,7 @@ pub struct UserConfig {
 impl Default for UserConfig {
     fn default() -> Self {
         Self {
-            ghost_text: "Enter 发送 · Ctrl-J 换行 · Esc 保存草稿返回".to_owned(),
+            ghost_text: "Enter 唤起官方发帖框 · Ctrl-J 换行 · Esc 保存草稿返回".to_owned(),
             nerd_font: false,
             sidebar: sidebar::Configuration {
                 width: 24,
@@ -142,7 +142,7 @@ pub const HELP_ENTRIES: &[BindingHelp] = &[
     BindingHelp { context: "推文与评论", keys: "/ 或 Ctrl-F", description: "打开本地缓存与永久书签的极速正则搜索" },
     BindingHelp { context: "大图预览", keys: "[ / ] 或 Left / Right", description: "在同一条推文的多张高清配图之间翻页" },
     BindingHelp { context: "大图预览", keys: "p / y / O / Esc", description: "复制当前查看的高清图片 / 在 Finder 中定位原图 / 关闭大图预览" },
-    BindingHelp { context: "编辑发布", keys: "Enter / Ctrl-J", description: "立即发布推文或带图回复 / 换行" },
+    BindingHelp { context: "编辑发布", keys: "Enter / Ctrl-J", description: "唤起 X 官方预填发帖或回复框，待发图片自动写入剪贴板 / 换行" },
     BindingHelp { context: "编辑发布", keys: "Ctrl-V 或 Cmd-V 或 :paste", description: "从系统剪贴板粘贴截图或图片文件，也可直接拖入图片" },
     BindingHelp { context: "编辑发布", keys: "Ctrl-O / Ctrl-D", description: "全屏高清预览待发图片 / 移除最后一张待发图片" },
     BindingHelp { context: "编辑发布", keys: "Esc", description: "退出编辑并自动保存本地草稿" },

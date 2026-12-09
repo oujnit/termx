@@ -116,9 +116,10 @@ pub enum Overlay {
 pub const COMMAND_SPECS: &[(&str, &str)] = &[
     ("search ", "搜索 X 全网实时推文，例如 :search rust tui"),
     ("user ", "查看指定用户主页，例如 :user @karpathy"),
-    ("post", "撰写一条新推文"),
-    ("reply", "回复当前选中的推文或评论"),
-    ("quote", "引用转发当前选中的推文"),
+    ("post", "撰写新推文并通过 X 官方预填页发布"),
+    ("reply", "回复当前选中推文并通过 X 官方预填回复框发布"),
+    ("quote", "引用转发当前选中推文并通过 X 官方预填页发布"),
+    ("intent", "重新在浏览器唤起上一次提交的 X 官方预填发帖或回复框"),
     ("paste", "将系统剪贴板里的截图或图片粘贴到待发框"),
     ("attach ", "添加本地图片文件至待发框，例如 :attach ~/pic.png"),
     ("clear-media", "清空当前待发框中的所有已挂载图片"),
@@ -207,6 +208,7 @@ pub struct AppState {
     spinner_step: usize,
     pending_copy_image_url: Option<String>,
     pending_card_tweet_id: Option<String>,
+    last_intent_url: Option<String>,
     known_context_tweets: HashMap<String, Tweet>,
     tweet_ancestors: HashMap<String, Vec<String>>,
 }
@@ -302,6 +304,7 @@ impl AppState {
             spinner_step: 0,
             pending_copy_image_url: None,
             pending_card_tweet_id: None,
+            last_intent_url: None,
             known_context_tweets: HashMap::new(),
             tweet_ancestors: HashMap::new(),
         }
@@ -1997,6 +2000,21 @@ impl AppState {
             self.begin_quote();
             return Vec::new();
         }
+        if cmd == "intent" {
+            if let Some(url) = self.last_intent_url.clone() {
+                match try_open_url_in_system(&url) {
+                    Ok(()) => {
+                        self.set_status("已在浏览器重新打开上一次的 X 官方预填发帖框");
+                    }
+                    Err(err) => {
+                        self.set_status(format!("打开浏览器失败: {err}"));
+                    }
+                }
+            } else {
+                self.set_status("暂无最近提交的预填发帖记录");
+            }
+            return Vec::new();
+        }
         if cmd == "paste" {
             return self.paste_system_clipboard();
         }
@@ -2740,25 +2758,65 @@ impl AppState {
             self.set_status("内容为空，请输入文字或粘贴图片后再发送");
             return Vec::new();
         }
-        self.posting = true;
-        let (reply_to_id, quote_url) = match &self.compose_target {
-            ComposeTarget::NewPost => (None, None),
-            ComposeTarget::Reply { tweet_id, .. } => (Some(tweet_id.clone()), None),
-            ComposeTarget::Quote { permalink, .. } => (None, Some(permalink.clone())),
-        };
-        if self.compose_media.is_empty() {
-            self.set_status("正在通过 Chrome 桥接发布…");
-        } else {
-            self.set_status(format!(
-                "正在上传 {} 张图片并发布推文…",
-                self.compose_media.len()
-            ));
+
+        let media_count = self.compose_media.len();
+        let mut copied_first_image = false;
+        if let Some(first_media) = self.compose_media.first() {
+            match crate::share_card::copy_image_file_to_clipboard(&first_media.path) {
+                Ok(_) => {
+                    copied_first_image = true;
+                }
+                Err(err) => {
+                    self.set_status(format!("待发图片写入剪贴板失败: {err}"));
+                    return Vec::new();
+                }
+            }
         }
-        vec![BridgeCommand::PostTweet {
-            text,
-            reply_to_id,
-            quote_url,
-            attachments: self.compose_media.clone(),
+
+        let intent_url = build_x_web_intent_url(&self.compose_target, &text);
+        if let Err(err) = try_open_url_in_system(&intent_url) {
+            self.set_status(format!("无法唤起系统浏览器打开发帖框: {err}"));
+            return Vec::new();
+        }
+
+        self.last_intent_url = Some(intent_url);
+        let is_reply = matches!(self.compose_target, ComposeTarget::Reply { .. });
+        let draft_key = self.compose_target.draft_key();
+        self.compose_input.clear();
+        self.compose_media.clear();
+        self.drafts.remove(&draft_key);
+        self.compose_target = ComposeTarget::NewPost;
+
+        let return_focus = if !self.thread_stack.is_empty() && is_reply {
+            Focus::Thread
+        } else {
+            self.last_content_focus
+        };
+        self.set_content_focus(return_focus);
+
+        if copied_first_image {
+            if media_count > 1 {
+                self.set_status(
+                    "已唤起 X 官方预填框并将首张图片写入剪贴板 · 在网页按 Cmd-V 贴图后 Cmd-Enter 发送",
+                );
+            } else {
+                self.set_status(
+                    "已唤起 X 官方预填框并将图片写入剪贴板 · 在网页按 Cmd-V 贴图后 Cmd-Enter 发送",
+                );
+            }
+        } else if is_reply {
+            self.set_status(
+                "已在浏览器唤起 X 官方预填回复框 · 按 Cmd-Enter 即可发出 · 误关可输 :intent 重开",
+            );
+        } else {
+            self.set_status(
+                "已在浏览器唤起 X 官方预填发帖框 · 按 Cmd-Enter 即可发出 · 误关可输 :intent 重开",
+            );
+        }
+
+        vec![BridgeCommand::SaveDraft {
+            key: draft_key,
+            text: String::new(),
         }]
     }
 
@@ -3490,18 +3548,78 @@ fn reveal_path(path: &Path) {
     }
 }
 
-fn open_url_in_system(url: &str) {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return;
+fn percent_encode_query_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0F)]));
+        }
     }
+    out
+}
+
+#[must_use]
+pub fn build_x_web_intent_url(target: &ComposeTarget, text: &str) -> String {
+    let mut params: Vec<String> = Vec::new();
+    match target {
+        ComposeTarget::NewPost => {
+            if !text.is_empty() {
+                params.push(format!("text={}", percent_encode_query_component(text)));
+            }
+        }
+        ComposeTarget::Reply { tweet_id, .. } => {
+            if !tweet_id.is_empty() {
+                params.push(format!(
+                    "in_reply_to={}",
+                    percent_encode_query_component(tweet_id)
+                ));
+            }
+            if !text.is_empty() {
+                params.push(format!("text={}", percent_encode_query_component(text)));
+            }
+        }
+        ComposeTarget::Quote { permalink, .. } => {
+            if !text.is_empty() {
+                params.push(format!("text={}", percent_encode_query_component(text)));
+            }
+            if !permalink.is_empty() {
+                params.push(format!("url={}", percent_encode_query_component(permalink)));
+            }
+        }
+    }
+    if params.is_empty() {
+        "https://x.com/intent/post".to_owned()
+    } else {
+        format!("https://x.com/intent/post?{}", params.join("&"))
+    }
+}
+
+fn try_open_url_in_system(url: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        url.starts_with("https://") || url.starts_with("http://"),
+        "仅支持打开 http 或 https 链接"
+    );
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open").arg(url).spawn();
+        Command::new("open").arg(url).spawn()?;
+        return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        Command::new("xdg-open").arg(url).spawn()?;
+        return Ok(());
     }
+    #[allow(unreachable_code)]
+    anyhow::bail!("当前系统不支持自动唤起默认浏览器")
+}
+
+fn open_url_in_system(url: &str) {
+    let _ = try_open_url_in_system(url);
 }
 
 fn guess_supported_image_mime(path: &Path) -> Option<&'static str> {
@@ -3914,5 +4032,37 @@ mod reply_context_tests {
         assert_eq!(anc_after.len(), 1);
         assert_eq!(anc_after[0].id, "100");
         assert_eq!(anc_after[0].text, "原帖正文");
+    }
+
+    #[test]
+    fn builds_official_x_web_intent_urls_for_post_reply_and_quote() {
+        let post_url = build_x_web_intent_url(&ComposeTarget::NewPost, "你好 X & Rust!");
+        assert_eq!(
+            post_url,
+            "https://x.com/intent/post?text=%E4%BD%A0%E5%A5%BD%20X%20%26%20Rust%21"
+        );
+
+        let reply_target = ComposeTarget::Reply {
+            tweet_id: "2130012343073702185".to_owned(),
+            author_handle: "DevinSoto".to_owned(),
+            excerpt: "excerpt".to_owned(),
+        };
+        let reply_url = build_x_web_intent_url(&reply_target, "第一行\n第二行");
+        assert_eq!(
+            reply_url,
+            "https://x.com/intent/post?in_reply_to=2130012343073702185&text=%E7%AC%AC%E4%B8%80%E8%A1%8C%0A%E7%AC%AC%E4%BA%8C%E8%A1%8C"
+        );
+
+        let quote_target = ComposeTarget::Quote {
+            tweet_id: "99".to_owned(),
+            author_handle: "karpathy".to_owned(),
+            permalink: "https://x.com/karpathy/status/99".to_owned(),
+            excerpt: "excerpt".to_owned(),
+        };
+        let quote_url = build_x_web_intent_url(&quote_target, "同意");
+        assert_eq!(
+            quote_url,
+            "https://x.com/intent/post?text=%E5%90%8C%E6%84%8F&url=https%3A%2F%2Fx.com%2Fkarpathy%2Fstatus%2F99"
+        );
     }
 }

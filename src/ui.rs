@@ -1428,7 +1428,7 @@ fn render_compose_box(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
         let hint = if app.compose_media.is_empty() {
             "Enter 详情 · R 刷新主页 · z 展开 · l 点赞 · r 回复 · s 卡片截图 · p 复制图片 · Y 链接 · ? 帮助"
         } else {
-            "草稿含待发图片 · 按 i 进入编辑框并按 Enter 直接发出"
+            "草稿含待发图片 · 按 i 进入编辑框并按 Enter 唤起官方预填发帖框"
         };
         frame.render_widget(
             Paragraph::new(hint).style(Style::default().fg(MUTED)),
@@ -1441,7 +1441,7 @@ fn render_compose_box(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
         let ghost = if app.compose_media.is_empty() {
             format!("{} · Ctrl-V 粘贴截图", app.config.ghost_text)
         } else {
-            "可直接按 Enter 纯图片发送，或输入配文后发送 · Ctrl-O 预览 · Ctrl-D 移除".to_owned()
+            "按 Enter 唤起 X 官方发帖框并将图片写入剪贴板 · Ctrl-O 预览 · Ctrl-D 移除".to_owned()
         };
         frame.render_widget(
             Paragraph::new(ghost).style(Style::default().fg(MUTED)),
